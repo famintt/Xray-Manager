@@ -30,7 +30,7 @@ sub_mode() {
   local mode
   mode="$(manager_env_or_setting "sub_mode" "temp")"
   case "${mode}" in
-  worker | temp) printf '%s' "${mode}" ;;
+  worker | substore | temp) printf '%s' "${mode}" ;;
   *) printf 'temp' ;;
   esac
 }
@@ -358,6 +358,10 @@ sub_start() {
     sub_report || return 1
     return 0
   fi
+  if [ "$(sub_mode)" = "substore" ]; then
+    sub_report_substore || return 1
+    return 0
+  fi
   sub_http_start || return 1
   sub_tunnel_start || return 1
   if [ -s "$(sub_url_file)" ]; then
@@ -381,7 +385,7 @@ sub_stop() {
 }
 
 sub_url() {
-  if [ "$(sub_mode)" = "worker" ]; then
+  if [ "$(sub_mode)" = "worker" ] || [ "$(sub_mode)" = "substore" ]; then
     if [ ! -s "$(sub_url_file)" ]; then
       sub_start >/dev/null 2>&1 || {
         print_err "订阅链接生成失败。"
@@ -411,6 +415,16 @@ sub_status() {
     echo "订阅链接：${url:-未生成}"
     return 0
   fi
+  if [ "$(sub_mode)" = "substore" ]; then
+    echo "Sub-Store 后端：$(substore_base 2>/dev/null || echo 未配置)"
+    echo "API 类型：$(substore_api 2>/dev/null || echo official)"
+    echo "订阅机器：$(sub_machine)"
+    echo "共享模式：$( [ "$(manager_env_or_setting sub_shared '')" = 1 ] && echo "是 ($(substore_shared_name 2>/dev/null || echo 未配置))" || echo 否 )"
+    echo "组合订阅：$(substore_collection 2>/dev/null || echo 未配置)"
+    echo "上报目标：$(substore_target 2>/dev/null || echo SingBox)"
+    echo "订阅链接：${url:-未生成}"
+    return 0
+  fi
   echo "HTTP 端口：127.0.0.1:$(sub_local_port)"
   echo "HTTP 进程：$([ -n "$(read_pid_file "$(sub_http_pid_file)" 2>/dev/null || true)" ] && echo running || echo stopped)"
   echo "隧道进程：$([ -n "$(read_pid_file "$(sub_tunnel_pid_file)" 2>/dev/null || true)" ] && echo running || echo stopped)"
@@ -424,6 +438,14 @@ ensure_sub() {
   if ! sub_build_file; then
     print_warn "订阅内容生成失败（可能暂无节点），已跳过本轮上报。"
     return 1
+  fi
+  if [ "$(sub_mode)" = "substore" ]; then
+    local links_hash
+    links_hash="$(sub_content_hash "$(sub_links_file)" 2>/dev/null || true)"
+    if [ ! -s "$(sub_url_file)" ] || [ -z "${links_hash}" ] || [ "${links_hash}" != "$(get_setting "sub_links_hash" "")" ]; then
+      sub_report_substore || return 1
+    fi
+    return 0
   fi
   if [ "$(sub_mode)" = "worker" ]; then
     local links_hash

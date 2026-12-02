@@ -520,19 +520,21 @@
             <select id="sub-mode" class="has-hint">
               <option value="" selected>不启用固定订阅</option>
               <option value="on">启用 Worker 固定订阅</option>
+              <option value="substore">启用 Sub-Store 直报</option>
             </select>
             <span class="hint-inline">选择后再填域名和 TOKEN</span>
           </div>
         </div>
         <div id="sub-extra" style="display:none">
         <div class="row">
-          <label>订阅域名 <span class="pill">sub_domain</span></label>
-          <input type="text" id="sub-domain" placeholder="如 https://sbsub.example.com 或 https://xxx.workers.dev">
+          <label>订阅域名 / Sub-Store 后端 <span class="pill">sub_domain</span></label>
+          <input type="text" id="sub-domain" placeholder="如 https://sbsub.example.com 或 https://sub.1733.dpdns.org">
         </div>
         <div class="row">
-          <label>订阅密钥 <span class="pill">sub_token</span></label>
-          <input type="text" id="sub-token" placeholder="sub-worker 的 TOKEN（建议 UUID）">
+          <label>订阅密钥 / Admin Token <span class="pill">sub_token</span></label>
+          <input type="text" id="sub-token" autocomplete="off" placeholder="Worker TOKEN 或 Sub-Store Admin Token">
         </div>
+        <div id="sub-worker-only">
         <p class="note">
           需先部署
           <a href="https://github.com/famintt/sub-worker" target="_blank" rel="noopener">sub-worker</a>：
@@ -540,6 +542,48 @@
           两项都填写后才会启用 Worker 订阅；留空则使用原临时订阅模式。
           <a href="https://guide.1733.dpdns.org/" target="_blank" rel="noopener">📖 图文教程（15 分钟）</a>
         </p>
+        </div>
+        <div id="sub-store-only" style="display:none">
+          <div class="row">
+            <label>机器 slug <span class="pill">sub_machine</span> <span class="hint-inline">共享模式可留空</span></label>
+            <input type="text" id="sub-machine" placeholder="可选；小写字母/数字开头，后续可用 _ -">
+          </div>
+          <div class="row">
+            <label>API 类型 <span class="pill">sub_api</span></label>
+            <div class="ctl">
+              <select id="sub-api">
+                <option value="cloudflare" selected>Cloudflare Native (/api/sources)</option>
+                <option value="official">官方 Sub-Store (/api/sub)</option>
+              </select>
+            </div>
+          </div>
+          <div class="row">
+            <label>共享订阅模式 <span class="pill">sub_shared</span></label>
+            <div class="ctl">
+              <input type="checkbox" id="sub-shared" checked>
+              <span class="hint-inline">所有机器写入同一个共享订阅</span>
+            </div>
+          </div>
+          <div class="row" id="sub-shared-row">
+            <label>共享订阅名 <span class="pill">sub_shared_name</span></label>
+            <input type="text" id="sub-shared-name" value="xm-shared" placeholder="如 xm-shared">
+          </div>
+          <div class="row">
+            <label>组合订阅/分组 <span class="pill">sub_collection</span> <span class="hint-inline">可选</span></label>
+            <input type="text" id="sub-collection" placeholder="Sub-Store 组合订阅名称">
+          </div>
+          <div class="row">
+            <label>上报目标 <span class="pill">sub_target</span></label>
+            <div class="ctl">
+              <select id="sub-target">
+                <option value="SingBox" selected>SingBox</option>
+                <option value="ClashMeta">ClashMeta</option>
+                <option value="JSON">JSON</option>
+              </select>
+            </div>
+          </div>
+          <p class="note">Sub-Store 直报：填写后端根地址和 Admin Token；Cloudflare Native 使用 /api/sources 并自动生成下载链接。上报前会读取远端并合并同订阅的其它机器。</p>
+        </div>
         </div>
       </section>
 
@@ -810,11 +854,29 @@
     // Worker 固定订阅：启用且域名和密钥都填写才下发
     var subDomain = val('sub-domain');
     var subToken = val('sub-token');
-    if (val('sub-mode') === 'on' && subDomain && subToken) {
+    var subMode = val('sub-mode');
+    if (subMode === 'on' && subDomain && subToken) {
       envs.push(['sub', "'1'"]);
       envs.push(['sub_mode', "'worker'"]);
       envs.push(['sub_domain', qv(subDomain)]);
       envs.push(['sub_token', qv(subToken)]);
+    } else if (subMode === 'substore' && subDomain && subToken) {
+      envs.push(['sub', "'1'"]);
+      envs.push(['sub_mode', "'substore'"]);
+      envs.push(['sub_domain', qv(subDomain.replace(/\/$/, ''))]);
+      envs.push(['sub_token', qv(subToken)]);
+      envs.push(['sub_api', qv(val('sub-api') || 'cloudflare')]);
+      envs.push(['sub_target', qv(val('sub-target') || 'SingBox')]);
+      var storeMachine = val('sub-machine');
+      if (storeMachine) envs.push(['sub_machine', qv(storeMachine)]);
+      var shared = $id('sub-shared') && $id('sub-shared').checked;
+      if (shared) {
+        envs.push(['sub_shared', "'1'"]);
+        var sharedName = val('sub-shared-name');
+        if (sharedName) envs.push(['sub_shared_name', qv(sharedName)]);
+      }
+      var collection = val('sub-collection');
+      if (collection) envs.push(['sub_collection', qv(collection)]);
     }
     return wrapCmd(envs, tail);
   }
@@ -870,11 +932,22 @@
     var box = $id('advanced-net-extra'); if (box) box.style.display = on ? '' : 'none';
   }
   function syncSub() {
-    var on = val('sub-mode') === 'on';
+    var mode = val('sub-mode') || '';
+    var on = mode !== '';
+    var worker = mode === 'on';
+    var store = mode === 'substore';
     ['sub-domain', 'sub-token'].forEach(function (id) {
       var el = $id(id); if (el) el.disabled = !on;
     });
+    ['sub-machine', 'sub-api', 'sub-shared', 'sub-shared-name', 'sub-collection', 'sub-target'].forEach(function (id) {
+      var el = $id(id); if (el) el.disabled = !store;
+    });
     var box = $id('sub-extra'); if (box) box.style.display = on ? '' : 'none';
+    var workerBox = $id('sub-worker-only'); if (workerBox) workerBox.style.display = worker ? '' : 'none';
+    var storeBox = $id('sub-store-only'); if (storeBox) storeBox.style.display = store ? '' : 'none';
+    var shared = $id('sub-shared');
+    var sharedRow = $id('sub-shared-row');
+    if (sharedRow) sharedRow.style.display = shared && shared.checked && store ? '' : 'none';
   }
   function syncAction() {
     var install = val('cmd-form') === 'install';

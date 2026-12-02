@@ -43,7 +43,26 @@ check_eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (expected [$3], a
 # printf 收到 SIGPIPE 会让整条管道返回 141，断言随机变红（本文件历史上多次偶发）。
 check_contains() { if [[ "$2" == *"$3"* ]]; then pass "$1"; else fail "$1 (missing [$3])"; fi; }
 
-check_eq "版本" "$(cat VERSION)" "v1.2.1"
+check_eq "版本" "$(cat VERSION)" "v1.2.2"
+check_contains "UI 有 Sub-Store 选项" "$(cat interface/index.html)" 'value="substore"'
+check_contains "UI 有 Sub-Store API" "$(cat interface/index.html)" 'id="sub-api"'
+check_contains "UI 有 Sub-Store 共享名" "$(cat interface/index.html)" 'id="sub-shared-name"'
+check_contains "worker.js 包含 substore" "$(cat interface/worker.js)" 'substore'
+
+# Sub-Store 直报
+check_eq "sub_mode substore" "substore" "$(sub_mode=substore; sub_mode)"
+check_eq "substore_api 默认 official" "official" "$(unset -v sub_api; substore_api)"
+check_eq "substore_target 默认 SingBox" "SingBox" "$(unset -v sub_target; substore_target)"
+check_eq "sub_report_dir" "${BASE_DIR}/sub" "$(sub_report_dir)"
+check_eq "substore_links_file 复用 links.txt" "$(sub_links_file)" "$(substore_links_file)"
+r="$(mktemp)"; l="$(mktemp)"; o="$(mktemp)"
+printf '%s\n' 'vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=reality&sni=a.com#other-Reality' >"$r"
+printf '%s\n' 'vless://11111111-1111-1111-1111-111111111111@2.2.2.2:443?security=reality&sni=a.com#demo-Reality' >"$l"
+sub_merge_lines "$r" "$l" "$o" >"$o.out"
+check_eq "sub_merge_lines 两行" "2" "$(wc -l <"$o.out" | tr -d ' ')"
+check_contains "sub_merge_lines 保留他机" "$(cat "$o.out")" "other-Reality"
+check_contains "sub_merge_lines 保留本机" "$(cat "$o.out")" "demo-Reality"
+rm -f "$r" "$l" "$o" "$o.out"
 check_contains "入口名称" "$(head -n 15 xm.sh)" "Xray 管理器"
 check_contains "UI 有 TUIC 卡" "$(cat interface/index.html)" 'id="tupt"'
 check_contains "UI 有 TUIC SNI" "$(cat interface/index.html)" 'id="tu_sni"'

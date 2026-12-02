@@ -77,6 +77,30 @@ name='HK' xm rep
 - Hysteria2：`hysteria2://password@host:port?sni=...`
 - 自签证书默认追加 `insecure=1` / `allow_insecure=1`。
 
+## Sub-Store 直报（可选）
+
+管理器可把 `sub/links.txt` 明文节点链接直接写入 Sub-Store 的 local 订阅，代替临时隧道或固定 Worker：
+
+```bash
+sub=1 \
+sub_mode=substore \
+sub_domain='https://substore.example.com' \
+sub_token='<Sub-Store Admin Token，可选>' \
+sub_api='cloudflare' \
+sub_machine='my-node' \
+sub_shared=1 \
+sub_shared_name='xm-shared' \
+sub_target='SingBox' \
+bash <(curl -fsSL .../install.sh) rep
+```
+
+- `sub_domain` 填 Sub-Store 后端根地址，不要带 `/api` 或 `/download`；
+- `sub_api=official` 使用官方 `/api/sub/:name`；`sub_api=cloudflare` 使用 Cloudflare-native `/api/sources/:name`，下载链接由 `/api/link/source/:name` 生成；
+- `sub_token` 可选，填写后作为 `Authorization: Bearer` 发送；
+- `sub_shared=1` 时所有机器写入同一个共享订阅，名称由 `sub_shared_name` 指定；否则每台机器写自己的 `sub_machine`；
+- 写入前会读取并合并他机行，只替换本机同端点旧行；写入后连续 GET 三次校验，失败不会记录成功状态；
+- 相关命令：`xm sub url`、`xm sub status`、`xm sub stop`。
+
 ## CDN 与 Argo
 
 - CDN 回源自签证书时，Cloudflare SSL/TLS 选 **Full**；选 **Full (Strict)** 需要 Origin CA 或受信证书。

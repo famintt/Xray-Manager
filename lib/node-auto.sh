@@ -379,6 +379,17 @@ auto_install() {
     [ -n "$(env_var "sub_read_token")" ] && set_setting "sub_read_token" "$(env_var "sub_read_token")" || true
     set_setting "sub_machine" "$(env_var "sub_machine")" || true
     ;;
+  substore)
+    set_setting "sub_mode" "substore" || true
+    set_setting "sub_domain" "$(env_var "sub_domain")" || true
+    set_setting "sub_token" "$(env_var "sub_token")" || true
+    set_setting "sub_api" "$(env_var "sub_api")" || true
+    set_setting "sub_machine" "$(env_var "sub_machine")" || true
+    set_setting "sub_shared" "$(env_var "sub_shared")" || true
+    set_setting "sub_shared_name" "$(env_var "sub_shared_name")" || true
+    set_setting "sub_collection" "$(env_var "sub_collection")" || true
+    set_setting "sub_target" "$(env_var "sub_target")" || true
+    ;;
   temp) set_setting "sub_mode" "temp" || true ;;
   "") ;;
   *) set_setting "sub_mode" "temp" || true ;;

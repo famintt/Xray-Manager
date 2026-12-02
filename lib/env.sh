@@ -60,7 +60,7 @@ _NET_TUNE_APPLIED=""
 
 # 模块统一加载：source 顺序即依赖顺序，xm.sh / watchdog.sh / 安装校验共用。
 # 开发态优先读 SOURCE_ROOT（源码目录），否则读安装态 LIB_DIR。
-XM_MODULES=(env io fmt storage settings network cert core render links node-add node-spec node-auto node-cmd argo tune service sub install menu cli-add cli)
+XM_MODULES=(env io fmt storage settings network cert core render links node-add node-spec node-auto node-cmd argo tune service sub sub-report install menu cli-add cli)
 
 xm_module_path() {
   local m="$1"
