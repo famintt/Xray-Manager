@@ -240,6 +240,38 @@ check_eq "命名：XUDP" "$(ENV_NAME=MiXeD auto_node_name XUDP)" "MiXeD-XUDP"
 
 
 
+# --- 拓扑校验 ---------------------------------------------------------------
+if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t' xray_validate_topology 2>/dev/null; then pass "拓扑校验 接受合法节点集"; else fail "拓扑校验 接受合法节点集"; fi
+if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t\nb\tvless-xhttp-reality\t21001\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝端口冲突"; else pass "拓扑校验 拒绝端口冲突"; fi
+if XRAY_TOPOLOGY_ROWS=$'a\tss\t21001\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝未支持协议"; else pass "拓扑校验 拒绝未支持协议"; fi
+if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t70000\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝越界端口"; else pass "拓扑校验 拒绝越界端口"; fi
+if XRAY_TOPOLOGY_ROWS=$'a\ttuic-v5\t21001\t\nb\ttuic-v5\t21002\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝重复 TUIC sidecar"; else pass "拓扑校验 拒绝重复 TUIC sidecar"; fi
+if XRAY_TOPOLOGY_ROWS=$'a\tvless-ws-argo\t21001\tbogus' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝非法 Argo 模式"; else pass "拓扑校验 拒绝非法 Argo 模式"; fi
+if XRAY_TOPOLOGY_ROWS=$'a\thy2\t21001\t\nb\thy2\t21002\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝重复 Hysteria2 sidecar"; else pass "拓扑校验 拒绝重复 Hysteria2 sidecar"; fi
+if grep -q "xray_validate_topology" lib/render.sh; then pass "render_config 渲染前调用拓扑校验"; else fail "render_config 渲染前调用拓扑校验"; fi
+
+# --- 卸载前置校验 -----------------------------------------------------------
+if uninstall_path_guard /usr/local/etc/xray-manager /usr/local/etc/xray-manager; then pass "uninstall_path_guard 接受字面量匹配路径"; else fail "uninstall_path_guard 接受字面量匹配路径"; fi
+if uninstall_path_guard /usr/local/etc/xray-manager-x /usr/local/etc/xray-manager; then fail "uninstall_path_guard 拒绝路径漂移"; else pass "uninstall_path_guard 拒绝路径漂移"; fi
+if uninstall_path_guard /usr/local/../etc /usr/local/../etc; then fail "uninstall_path_guard 拒绝 .. 组件"; else pass "uninstall_path_guard 拒绝 .. 组件"; fi
+if uninstall_path_guard / /; then fail "uninstall_path_guard 拒绝根目录"; else pass "uninstall_path_guard 拒绝根目录"; fi
+if uninstall_no_mounts /proc; then fail "uninstall_no_mounts 拒绝挂载点"; else pass "uninstall_no_mounts 拒绝挂载点"; fi
+if uninstall_no_mounts /usr/local/etc/xray-manager; then pass "uninstall_no_mounts 接受普通目录"; else fail "uninstall_no_mounts 接受普通目录"; fi
+if BASE_DIR=/tmp/xray-manager-drift uninstall_preflight; then fail "uninstall_preflight 拒绝被改写的 BASE_DIR"; else pass "uninstall_preflight 拒绝被改写的 BASE_DIR"; fi
+
+OT_DIR="$(mktemp -d)"
+otter_generate_cert "${OT_DIR}" "www.apple.com"
+if [ -s "${OT_DIR}/server.crt" ] && [ -s "${OT_DIR}/server.key" ]; then pass "otter 生成 DER 证书"; else fail "otter 生成 DER 证书"; fi
+otter_write_invitation "${OT_DIR}" "1.2.3.4:24444" "www.apple.com" "token-abc" 1
+OT_LINK="$(otter_link_from_invitation "${OT_DIR}" "www.apple.com")"
+case "${OT_LINK}" in otter://*#www.apple.com) pass "otter 链接格式" ;; *) fail "otter 链接格式" ;; esac
+case "${OT_LINK}" in *"=+"*) fail "otter 链接使用 base64url 无填充" ;; *) pass "otter 链接使用 base64url 无填充" ;; esac
+otter_write_server_toml "${OT_DIR}" "24444" "token-abc" 1
+if grep -q 'enable_quic = true' "${OT_DIR}/server.toml"; then pass "otter server.toml 开启 QUIC"; else fail "otter server.toml 开启 QUIC"; fi
+otter_write_server_toml "${OT_DIR}" "24444" "token-abc" 0
+if grep -q 'enable_quic = false' "${OT_DIR}/server.toml" && grep -q 'listen_quic = ""' "${OT_DIR}/server.toml"; then pass "otter server.toml 关闭 QUIC"; else fail "otter server.toml 关闭 QUIC"; fi
+rm -rf "${OT_DIR}"
+
 if [ "${FAIL}" -gt 0 ]; then
   printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
   exit 1

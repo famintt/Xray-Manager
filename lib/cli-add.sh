@@ -139,7 +139,7 @@ cli_add() {
   fi
   port="$(cli_port_value "${port}")" || { print_err "--port 必须为 1-65535 的整数"; return 2; }
   case "${protocol,,}" in
-    reality|vless-reality|xhttp-reality|xhttp|grpc-reality|grpc|ws|vless-ws|vless-ws-tls|vless-ws-cdn|xhttp-cdn|grpc-cdn|argo|vless-argo|tuic|tuic-v5|tuic5|hysteria2|hy2) ;;
+    reality|vless-reality|xhttp-reality|xhttp|grpc-reality|grpc|ws|vless-ws|vless-ws-tls|vless-ws-cdn|xhttp-cdn|grpc-cdn|argo|vless-argo|tuic|tuic-v5|tuic5|hysteria2|hy2|otter|ot) ;;
     *) print_err "不支持的协议：${protocol}"; return 2 ;;
   esac
   case "${transport}" in ''|ws|xhttp|grpc) ;; *) print_err "--transport 仅支持 ws/xhttp/grpc"; return 2 ;; esac
@@ -195,6 +195,10 @@ cli_add() {
     hysteria2|hy2)
       export hypt="${port}"
       [ -n "${sni}" ] && export hy_sni="${sni}"
+      ;;
+    otter|ot)
+      export otpt="${port}"
+      [ -n "${sni}" ] && export ot_sni="${sni}"
       ;;
     *)
       print_err "不支持的协议：${protocol}"; return 2

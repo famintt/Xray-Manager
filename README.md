@@ -134,6 +134,31 @@ bash <(curl -fsSL .../install.sh) rep
 - TUIC v5 使用 `uuid` + `password`；Hysteria2 使用 `password`；默认自签证书，复用 SNI。
 - 两个 sidecar 不创建独立 systemd unit，由 `xm` 启动流程和 watchdog 管理。
 
+## Otter 节点（自研协议侧车）
+
+otter（https://github.com/virgo699/otter-proxy）是自研协议：xray / sing-box / mihomo 都不能作为客户端连接它。因此管理器把它做成**独立侧车进程**托管，而不是写进入站配置：
+
+- 每个 otter 节点一个目录：`${BASE_DIR}/otter/<tag>/`，含 `server.toml`（DER 证书 + 私钥 + token）、`invitation.json`、`link.txt`；
+- 证书必须是终端实体证书（`CA:FALSE` + `serverAuth`），上游用 rustls 校验，用普通自签会报 `CaUsedAsEndEntity`；
+- 服务端二进制首次使用时从上游 Release 下载并校验 `SHA256SUMS`，装在 `${BASE_DIR}/otter/bin/otter-server`；
+- 链接形如 `otter://<base64url(JSON)>#<server_name>`，**只能由 otter-client 导入**，不会出现在 Clash / sing-box / v2rayN 订阅里；
+- 生命周期跟随管理器：`start`/`stop`/`restart` 会同步侧车，删除节点或卸载管理器会停掉并清理侧车与 unit。
+
+```bash
+otpt=24444 ot_sni=www.apple.com ot_quic=1 name='HK' bash xm.sh rep
+```
+
+- `otpt`：otter 端口（必填）；
+- `ot_sni`：证书 CN/SAN 与链接里的 `server_name`，默认 `www.apple.com`；
+- `ot_quic`：`1` 同时监听 QUIC（UDP，与 TCP 同端口），`0` 只开 TCP；
+- `ot_advertise`：链接里对外公布的地址，默认取 `direct_host` / `server_ip` / 公网 IP 加端口。
+
+客户端需要自行下载 otter-client 并用该链接导入：
+
+```bash
+otter-client run --link 'otter://...#www.apple.com' --socks-listen 127.0.0.1:1080
+```
+
 ## 网络调优
 
 默认关闭，仅 `net_tune=1/on/yes/true` 显式启用运行时调优，不测速、不按带宽推断。已有持久设置仍按显式值处理：

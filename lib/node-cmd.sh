@@ -27,6 +27,7 @@ delete_all_nodes() {
   while IFS= read -r tag; do
     [ -n "${tag}" ] || continue
     stop_argo_node "${tag}"
+    otter_remove_node "${tag}" || true
     cert_file="$(node_value "${tag}" "certificate_path")"
     key_file="$(node_value "${tag}" "key_path")"
     remove_node_certificates "${tag}" "${cert_file}" "${key_file}"
@@ -147,6 +148,7 @@ delete_node() {
   if [[ "${protocol}" == *-argo ]]; then
     stop_argo_node "$tag"
   fi
+  otter_remove_node "$tag" || true
   delete_node_records "$tag"
   remove_node_certificates "$tag" "$cert_file" "$key_file"
   invalidate_port_caches

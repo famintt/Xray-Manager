@@ -98,8 +98,89 @@ _xray_sockopt_json() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# 拓扑校验：渲染前用纯 shell 检查节点集合，不依赖 Xray 二进制，
+# 把“端口冲突 / 协议非法 / 端口越界 / 单例协议重复 / Argo 模式非法”
+# 这类结构性错误挡在写配置之前，避免生成一份 Xray 能加载但语义错误的配置。
+# 测试可注入 XRAY_TOPOLOGY_ROWS（每行：tag<TAB>protocol<TAB>port<TAB>argo_mode）。
+# ---------------------------------------------------------------------------
+xray_topology_rows() {
+  local tag
+  if [ -n "${XRAY_TOPOLOGY_ROWS:-}" ]; then
+    printf '%s\n' "${XRAY_TOPOLOGY_ROWS}"
+    return 0
+  fi
+  while IFS= read -r tag; do
+    [ -n "${tag}" ] || continue
+    node_meta_array "${tag}" || continue
+    printf '%s\t%s\t%s\t%s\n' "${tag}" "${NODE_META[0]:-}" "${NODE_META[2]:-}" "${NODE_META[20]:-}"
+  done < <(iter_node_tags)
+}
+
+xray_protocol_supported() {
+  case "$1" in
+    vless-*) return 0 ;;
+    tuic-v5|hy2) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+xray_validate_topology() {
+  local rows tag protocol port argo_mode failed=0
+  local -A seen_port=()
+  local tuic_count=0 hy2_count=0 total=0
+  rows="$(xray_topology_rows)" || { print_err "读取节点拓扑失败。"; return 1; }
+  while IFS=$'\t' read -r tag protocol port argo_mode; do
+    [ -n "${tag}" ] || continue
+    total=$((total + 1))
+    if ! xray_protocol_supported "${protocol}"; then
+      print_err "拓扑校验：节点 ${tag} 的协议 ${protocol:-<空>} 不在支持列表（vless-*/tuic-v5/hy2）。"
+      failed=1
+      continue
+    fi
+    case "${port}" in
+      ''|*[!0-9]*) print_err "拓扑校验：节点 ${tag} 的端口 ${port:-<空>} 不是数字。"; failed=1; continue ;;
+    esac
+    if [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
+      print_err "拓扑校验：节点 ${tag} 的端口 ${port} 超出 1-65535。"
+      failed=1
+      continue
+    fi
+    if [ -n "${seen_port[${port}]:-}" ]; then
+      print_err "拓扑校验：端口 ${port} 被 ${seen_port[${port}]} 与 ${tag} 同时占用。"
+      failed=1
+    else
+      seen_port[${port}]="${tag}"
+    fi
+    case "${argo_mode}" in
+      ''|temp|fixed|token) ;;
+      *) print_err "拓扑校验：节点 ${tag} 的 Argo 模式 ${argo_mode} 非法（temp/fixed/token）。"; failed=1 ;;
+    esac
+    case "${protocol}" in
+      tuic-v5) tuic_count=$((tuic_count + 1)) ;;
+      hy2) hy2_count=$((hy2_count + 1)) ;;
+    esac
+  done <<<"${rows}"
+  if [ "${tuic_count}" -gt 1 ]; then
+    print_err "拓扑校验：TUIC sidecar 只能有一个，当前 ${tuic_count} 个。"
+    failed=1
+  fi
+  if [ "${hy2_count}" -gt 1 ]; then
+    print_err "拓扑校验：Hysteria2 sidecar 只能有一个，当前 ${hy2_count} 个。"
+    failed=1
+  fi
+  if [ "${failed}" != 0 ]; then
+    print_err "节点拓扑校验未通过，已拒绝生成配置（共 ${total} 个节点）。"
+    return 1
+  fi
+  return 0
+}
+
 render_config() {
   local inbounds_json tmp tags level outbound_sockopt
+  if ! xray_validate_topology; then
+    return 1
+  fi
   if ! tags="$(iter_node_tags)"; then
     print_err "读取节点列表失败。"
     return 1
@@ -248,6 +329,9 @@ render_inbound_for_tag() {
       _vless_inbound "$tag" "$name" "$port" "$uuid" "$network" none "$sni" "$ws_path" "" "" "" "" "" "argo" "127.0.0.1" ;;
     tuic-v5|hy2)
       # 官方 TUIC v5 / Hysteria2 由 sidecar 核心处理，不写入 Xray 配置。
+      return 0 ;;
+    otter)
+      # otter 是独立侧车进程（otter-server），不写入 Xray 配置。
       return 0 ;;
     *) print_warn "未知 Xray 协议：${protocol}"; return 1 ;;
   esac

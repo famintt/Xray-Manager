@@ -214,6 +214,7 @@
           <div class="pitem"><label>VLESS+gRPC+Reality <span class="pill">grpt</span></label><input type="text" class="port-input" id="grpt" placeholder="如 8444，或点 🎲 随机" inputmode="numeric"></div>
           <div class="pitem"><label>TUIC v5（官方） <span class="pill">tupt</span></label><input type="text" class="port-input" id="tupt" placeholder="如 11444，或点 🎲 随机" inputmode="numeric"></div>
           <div class="pitem"><label>Hysteria2（官方） <span class="pill">hypt</span></label><input type="text" class="port-input" id="hypt" placeholder="如 11443，或点 🎲 随机" inputmode="numeric"></div>
+          <div class="pitem"><label>Otter <span class="pill">otpt</span></label><input type="text" class="port-input" id="otpt" placeholder="如 24444（侧车进程，需 otter-client 导入）" inputmode="numeric"></div>
         </div>
         <div class="row">
           <label>XHTTP 模式 <span class="pill">XM_XHTTP_MODE</span></label>
@@ -829,7 +830,7 @@
       numEnv('mtpt', 'mtpt', envs);
     }
     // 直连协议端口
-    ['vlrt', 'xrpt', 'grpt', 'tupt', 'hypt'].forEach(function (k) { numEnv(k, k, envs); });
+    ['vlrt', 'xrpt', 'grpt', 'tupt', 'hypt', 'otpt'].forEach(function (k) { numEnv(k, k, envs); });
     var cdnOn = val('ws-mode') === 'cdn';
     var argoOn = val('argo') === 'vlpt';
     if (cdnOn) ['wspt', 'xwpt', 'gwpt'].forEach(function (k) { numEnv(k, k, envs); });

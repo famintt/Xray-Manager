@@ -5,3 +5,4 @@ dist/
 cf_token
 node_modules/
 .wrangler/
+tests/bin/

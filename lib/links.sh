@@ -146,6 +146,8 @@ build_share_link() {
       e_sni="${enc[0]:-}"; e_name="${enc[1]:-}"
       printf 'hysteria2://%s@%s:%s?sni=%s%s#%s' \
         "$(url_encode "$password")" "$host" "$port" "$e_sni" "$insecure" "$e_name" ;;
+    otter)
+      otter_node_link "$tag" || return 1 ;;
     *) print_warn "未知协议：${protocol}"; return 1 ;;
   esac
 }

@@ -427,10 +427,103 @@ update_script() {
   print_ok "项目文件与服务验收完成：$latest_tag"
 }
 
+# ---- 卸载前置校验 ---------------------------------------------------------
+# 删除前把每个待删路径钉死到字面量预期值，并排除符号链接、非 root 属主、
+# 可写祖先与挂载点。路径被改写、单元被顶替时拒绝卸载，而不是照删。
+uninstall_path_guard() {
+  local path="$1" expected="$2" owner="${3:-root}" part="" component mode
+  [ "$path" = "$expected" ] || return 1
+  case "$path" in /*) ;; *) return 1 ;; esac
+  [ "$path" != / ] || return 1
+  local -a components=()
+  IFS=/ read -r -a components <<<"$path"
+  for component in "${components[@]}"; do
+    [ -n "$component" ] || continue
+    case "$component" in .|..) return 1 ;; esac
+    part="$part/$component"
+    [ ! -L "$part" ] || return 1
+    [ -e "$part" ] || continue
+    [ "$owner" != root ] || [ "$(stat -c %u "$part" 2>/dev/null)" = 0 ] || return 1
+    mode="$(stat -c %a "$part" 2>/dev/null)" || return 1
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    # 组/其他可写会让别人替换目标；粘滞位目录（/tmp）不算。
+    if (( (8#$mode & 8#022) != 0 )); then
+      (( (8#$mode & 8#1000) != 0 )) || return 1
+    fi
+  done
+  return 0
+}
+
+# 目标本身或它的子路径是挂载点时拒绝：rm -rf 会把挂载卷内容清空。
+uninstall_no_mounts() {
+  local path="$1" mount rest
+  [ -n "$path" ] || return 1
+  [ -r /proc/self/mountinfo ] || return 0
+  while read -r _ _ _ _ mount rest; do
+    case "$mount" in "$path"|"$path"/*) return 1 ;; esac
+  done </proc/self/mountinfo
+  return 0
+}
+
+# 单元文件存在时必须是 systemd 真正加载的那一份，且没有 drop-in 覆盖。
+uninstall_unit_drift() {
+  local file="$1" name state frag drops
+  [ -e "$file" ] || return 0
+  systemd_available || return 1
+  name="${file##*/}"
+  state="$(systemctl show -p LoadState --value "$name" 2>/dev/null)" || return 1
+  [ "$state" = loaded ] || return 1
+  frag="$(systemctl show -p FragmentPath --value "$name" 2>/dev/null)" || return 1
+  [ "$frag" = "$file" ] || return 1
+  drops="$(systemctl show -p DropInPaths --value "$name" 2>/dev/null)" || return 1
+  [ -z "$drops" ] || return 1
+  return 0
+}
+
+uninstall_preflight() {
+  local entry name expected owner
+  [ "$(id -u 2>/dev/null)" = 0 ] || return 1
+  for name in stat id grep rm; do command -v "$name" >/dev/null 2>&1 || return 1; done
+  [ "$SERVICE_NAME" = 'xray-manager' ] || return 1
+  [ "$WATCHDOG_SERVICE_NAME" = 'xray-manager-watchdog' ] || return 1
+  [ "$WATCHDOG_TIMER_NAME" = 'xray-manager-watchdog.timer' ] || return 1
+  while IFS='|' read -r name expected owner; do
+    [ -n "$name" ] || continue
+    uninstall_path_guard "${!name}" "$expected" "${owner:-root}" || return 1
+  done <<'SBM_UNINSTALL_TABLE'
+BASE_DIR|/usr/local/etc/xray-manager|root
+LIB_DIR|/usr/local/lib/xray-manager|root
+INSTALL_BIN|/usr/local/bin/xm|root
+XRAY_BIN|/usr/local/bin/xray|root
+TUIC_BIN|/usr/local/bin/tuic-server|root
+HYSTERIA_BIN|/usr/local/bin/hysteria|root
+MTP_BIN|/usr/local/bin/mtp|root
+DATA_PLANE_DIR|/var/lib/xray-manager/data|any
+SYSTEMD_SERVICE_FILE|/etc/systemd/system/xray-manager.service|root
+SYSTEMD_WATCHDOG_SERVICE_FILE|/etc/systemd/system/xray-manager-watchdog.service|root
+SYSTEMD_WATCHDOG_TIMER_FILE|/etc/systemd/system/xray-manager-watchdog.timer|root
+OPENRC_SERVICE_FILE|/etc/init.d/xray-manager|root
+SBM_UNINSTALL_TABLE
+  [ -d "$BASE_DIR" ] || return 1
+  [ -d "$LIB_DIR" ] || return 1
+  for entry in '/usr/local/etc/xray-manager /usr/local/lib/xray-manager /var/lib/xray-manager/data'; do
+    uninstall_no_mounts "$entry" || return 1
+  done
+  for name in SYSTEMD_SERVICE_FILE SYSTEMD_WATCHDOG_SERVICE_FILE SYSTEMD_WATCHDOG_TIMER_FILE; do
+    uninstall_unit_drift "${!name}" || return 1
+  done
+  return 0
+}
+
 uninstall_project() {
   local tag
   if ! confirm_yes "这将卸载 ${PROJECT_NAME}，是否继续？"; then
     print_info "已取消卸载。"
+    return 1
+  fi
+
+  if ! uninstall_preflight; then
+    print_err "卸载前置校验未通过：安装路径与预期不一致（被改写、被符号链接顶替、落在挂载点上，或服务单元被覆盖）。已拒绝删除，请人工核对后再操作。"
     return 1
   fi
 

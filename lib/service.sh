@@ -620,6 +620,7 @@ service_state() {
 stop_service() {
   local log_file="${BASE_DIR}/logs/xray.log" reason_file="${BASE_DIR}/logs/stop_reason.log" status=0
   stop_aux_services || status=1
+  if [ "${XM_TEST_MODE:-0}" != "1" ]; then otter_stop_all || true; fi
   if [ -s "${log_file}" ]; then
     tail -n 50 "${log_file}" >"${reason_file}" 2>/dev/null || true
     chmod 600 "${reason_file}" 2>/dev/null || true
@@ -681,6 +682,9 @@ reload_service() {
   fi
   stop_service || return 1
   start_service || return 1
+  if [ "${XM_TEST_MODE:-0}" != "1" ] && ! otter_sync_all; then
+    print_warn "部分 otter 侧车节点未能启动，请检查 otter-<tag>.service。"
+  fi
   # A07/XR-06：就绪自检失败说明新配置的端口没起来（被占用/绑定失败），
   # 旧实现吞掉结果继续返回 0，调用方会当成部署成功并上报订阅。
   if [ "${XM_TEST_MODE:-0}" != "1" ]; then
