@@ -35,15 +35,118 @@ sub_mode() {
   esac
 }
 
+_sub_valid_ipv4() {
+  local ip="$1" octet
+  [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local -a octets
+  IFS=. read -r -a octets <<<"${ip}"
+  for octet in "${octets[@]}"; do
+    # 不接受浏览器/curl 可能按八进制解释的前导零。
+    [[ "${octet}" == 0 || "${octet}" != 0* ]] && [ "$((10#${octet}))" -le 255 ] || return 1
+  done
+}
+
+_sub_valid_ipv6() {
+  local ip="$1" groups group count=0 compressed=0 tail
+  [[ "${ip}" == *:* ]] && [[ "${ip}" =~ ^[0-9a-fA-F:.]+$ ]] || return 1
+  [[ "${ip}" != :* || "${ip}" == ::* ]] && [[ "${ip}" != *: || "${ip}" == *:: ]] || return 1
+  if [[ "${ip}" == *.* ]]; then
+    tail="${ip##*:}"
+    _sub_valid_ipv4 "${tail}" || return 1
+    ip="${ip%${tail}}0:0"
+  fi
+  if [[ "${ip}" == *::* ]]; then
+    compressed=1
+    groups="${ip/::/:}"
+    [[ "${groups}" != *::* ]] || return 1
+    groups="${groups#:}"; groups="${groups%:}"
+  else
+    groups="${ip}"
+    [[ "${groups}" != :* && "${groups}" != *: ]] || return 1
+  fi
+  local -a parts=()
+  [ -z "${groups}" ] || IFS=: read -r -a parts <<<"${groups}"
+  for group in "${parts[@]}"; do
+    [[ "${group}" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+    count=$((count + 1))
+  done
+  if [ "${compressed}" = 1 ]; then [ "${count}" -lt 8 ]; else [ "${count}" -eq 8 ]; fi
+}
+
+_sub_valid_dns_host() {
+  local host="$1" label
+  [ "${#host}" -le 253 ] && [[ "${host}" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+  [[ "${host}" != .* && "${host}" != *. && "${host}" != *..* ]] || return 1
+  local -a labels
+  IFS=. read -r -a labels <<<"${host}"
+  for label in "${labels[@]}"; do
+    [ "${#label}" -le 63 ] && [[ "${label}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || return 1
+  done
+}
+
+# 共享给 Worker/Sub-Store。只接受明确的 host[:port][/base-path]；不修剪原值。
+sub_validate_base_url() {
+  local base="${1:-}" scheme rest authority host port="" path="" check item allow=0
+  [ -n "${base}" ] && [[ "${base}" != *[[:space:][:cntrl:]]* ]] || return 1
+  [[ "${base}" != *'?'* && "${base}" != *'#'* && "${base}" != *'\'* ]] || return 1
+  [[ "${base}" == *'://'* ]] || base="https://${base}"
+  scheme="${base%%://*}"; scheme="${scheme,,}"
+  case "${scheme}" in https | http) ;; *) return 1 ;; esac
+  rest="${base#*://}"; authority="${rest%%/*}"
+  [ -n "${authority}" ] && [[ "${authority}" != *'@'* ]] || return 1
+  [ "${rest}" = "${authority}" ] || path="/${rest#*/}"
+  if [[ "${authority}" == \[* ]]; then
+    [[ "${authority}" == *\]* ]] || return 1
+    host="${authority#\[}"; host="${host%%\]*}"
+    _sub_valid_ipv6 "${host}" || return 1
+    check="${authority#*\]}"
+    if [ -n "${check}" ]; then [[ "${check}" == :* ]] || return 1; port="${check#:}"; fi
+    authority="[${host,,}]"
+  else
+    [[ "${authority}" != *:*:* ]] || return 1
+    host="${authority%%:*}"
+    [ "${authority}" = "${host}" ] || port="${authority#*:}"
+    host="${host,,}"; host="${host%.}"
+    if [[ "${host}" =~ ^[0-9.]+$ ]]; then _sub_valid_ipv4 "${host}" || return 1
+    else _sub_valid_dns_host "${host}" || return 1; fi
+    authority="${host}"
+  fi
+  # 带冒号却没有端口也属于无效输入。
+  if [[ "${rest%%/*}" == *: ]]; then return 1; fi
+  if [ -n "${port}" ]; then
+    [[ "${port}" =~ ^[0-9]{1,5}$ ]] && [ "$((10#${port}))" -ge 1 ] && [ "$((10#${port}))" -le 65535 ] || return 1
+    authority="${authority}:$((10#${port}))"
+  fi
+  # 路径仅允许 URL 路径字符和完整转义；拒绝会被客户端规范化的点段/编码分隔符。
+  check="${path}"
+  while [[ "${check}" == *%* ]]; do
+    check="${check#*%}"
+    [[ "${check}" =~ ^[0-9a-fA-F]{2} ]] || return 1
+    case "${check:0:2}" in 2[eEfF] | 5[cC]) return 1 ;; esac
+    check="${check:2}"
+  done
+  [[ "${path}" =~ ^[/A-Za-z0-9._~!\$\&\'\(\)\*+,\;=:@%-]*$ ]] || return 1
+  case "/${path}/" in */./* | */../*) return 1 ;; esac
+  while [[ "${path}" == */ ]]; do path="${path%/}"; done
+  if [ "${scheme}" = http ]; then
+    [ "$(manager_env_or_setting sub_allow_http 0)" = 1 ] || return 1
+    local -a allowed=()
+    check="$(manager_env_or_setting sub_http_allowed_hosts '')"
+    read -r -a allowed <<<"${check//,/ }"
+    for item in "${allowed[@]}"; do
+      item="${item,,}"; item="${item#\[}"; item="${item%\]}"; item="${item%.}"
+      [ "${host,,}" != "${item}" ] || allow=1
+    done
+    [ "${allow}" = 1 ] || return 1
+  fi
+  printf '%s://%s%s' "${scheme}" "${authority}" "${path}"
+}
+
 sub_worker_base() {
   local base
-  base="$(manager_env_or_setting "sub_domain" "")"
-  [ -n "${base}" ] || return 1
-  case "${base}" in
-  http://* | https://*) ;;
-  *) base="https://${base}" ;;
-  esac
-  printf '%s' "${base%/}"
+  base="$(manager_env_or_setting_raw sub_domain ''; printf '.')"
+  base="${base%.}"
+  sub_validate_base_url "${base}"
 }
 
 # A05：上报（写）与订阅读取（读）分离。只给读取方 sub_read_token 时，
@@ -73,17 +176,82 @@ sub_worker_token() {
 }
 
 sub_token_is_split() {
-  [ -n "${SUB_REPORT_TOKEN:-}" ] && [ -n "${SUB_READ_TOKEN:-}" ]
+  local report_token read_token
+  report_token="$(sub_report_token)"
+  read_token="$(sub_read_token)"
+  [ -n "${report_token}" ] && [ -n "${read_token}" ] && [ "${report_token}" != "${read_token}" ]
+}
+
+sub_machine_identity_file() { printf '%s/machine-identity.json' "$(sub_dir)"; }
+
+_sub_machine_slug() {
+  local raw="$1"
+  raw="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+  [ -n "${raw}" ] || raw="node"
+  printf '%s' "${raw:0:64}"
+}
+
+_sub_machine_identity_valid() {
+  [ -f "$1" ] && [ ! -L "$1" ] && jq -e '
+    .schema == 1 and (.machine_id | type == "string" and test("^xm-[0-9a-f]{32}$"))
+    and (.legacy_key | type == "string") and (.display_name | type == "string")
+  ' "$1" >/dev/null 2>&1
+}
+
+_sub_ensure_machine_identity() {
+  local file tmp id legacy display
+  file="$(sub_machine_identity_file)"
+  if [ -e "${file}" ] || [ -L "${file}" ]; then
+    _sub_machine_identity_valid "${file}" || { print_err "订阅机器身份文件无效，请先备份检查：${file}"; return 1; }
+    return 0
+  fi
+  ensure_dir_mode "$(sub_dir)" 700 || return 1
+  id="xm-$(generate_hex 16)" || return 1
+  [[ "${id}" =~ ^xm-[0-9a-f]{32}$ ]] || return 1
+  legacy="$(manager_env_or_setting sub_machine '')"
+  [ -z "${legacy}" ] || legacy="$(_sub_machine_slug "${legacy}")"
+  display="$(manager_env_or_setting_raw name ''; printf '.')"; display="${display%.}"
+  if [ -z "${display}" ]; then
+    display="$(manager_env_or_setting_raw sub_machine ''; printf '.')"; display="${display%.}"
+  fi
+  [ -n "${display}" ] || display="$(hostname 2>/dev/null || printf node)"
+  tmp="$(mktemp "$(sub_dir)/.machine-identity.XXXXXX")" || return 1
+  if ! jq -n --arg id "${id}" --arg legacy "${legacy}" --arg display "${display}" \
+      '{schema:1,machine_id:$id,legacy_key:$legacy,display_name:$display}' >"${tmp}"; then
+    rm -f "${tmp}"; return 1
+  fi
+  chmod 600 "${tmp}"
+  # hard-link 创建不覆盖已有记录；并发首次调用只会保留同一份随机身份。
+  ln "${tmp}" "${file}" 2>/dev/null || true
+  rm -f "${tmp}"
+  _sub_machine_identity_valid "${file}"
+}
+
+sub_machine_id() {
+  _sub_ensure_machine_identity || return 1
+  jq -jr '.machine_id' "$(sub_machine_identity_file)"
+}
+
+sub_machine_legacy_key() {
+  _sub_ensure_machine_identity || return 1
+  jq -jr '.legacy_key' "$(sub_machine_identity_file)"
+}
+
+sub_machine_display_name() {
+  local display
+  display="$(manager_env_or_setting_raw name ''; printf '.')"; display="${display%.}"
+  if [ -n "${display}" ]; then printf '%s' "${display}"; return 0; fi
+  _sub_ensure_machine_identity || return 1
+  jq -jr '.display_name' "$(sub_machine_identity_file)"
 }
 
 sub_machine() {
   local raw
-  raw="$(manager_env_or_setting "sub_machine" "")"
-  [ -n "${raw}" ] || raw="$(manager_env_or_setting "name" "")"
-  [ -n "${raw}" ] || raw="$(hostname 2>/dev/null || printf 'node')"
-  raw="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
-  [ -n "${raw}" ] || raw="node"
-  printf '%s' "${raw:0:64}"
+  _sub_ensure_machine_identity || return 1
+  raw="$(manager_env_or_setting sub_machine '')"
+  if [ -n "${raw}" ]; then _sub_machine_slug "${raw}"; return 0; fi
+  raw="$(sub_machine_legacy_key)" || return 1
+  if [ -n "${raw}" ]; then printf '%s' "${raw}"; else sub_machine_id; fi
 }
 
 sub_content_hash() {
@@ -101,7 +269,7 @@ sub_content_hash() {
 sub_report() {
   local base token read_token machine file url header_file response_file status hash links_hash
   base="$(sub_worker_base)" || {
-    print_err "订阅设置缺少域名（sub_domain）。"
+    print_err "订阅地址无效或未获准使用 HTTP（sub_domain；默认要求 HTTPS）。"
     return 1
   }
   token="$(sub_worker_token)"
@@ -113,11 +281,11 @@ sub_report() {
   # （sub_report_token/sub_read_token），条件恒真；且订阅 URL 仍拼上报 token，
   # 读取方等于拿到写权限。这里改用统一的判定函数，URL 用只读 token。
   if ! sub_token_is_split; then
-    print_warn "当前仅配置了单一 sub_token（读写同权）。建议分别设置 sub_report_token/sub_read_token。"
+    print_warn "当前有效上报/读取密钥未分离（相同或缺少只读密钥，读写同权）。建议设置不同的 sub_report_token/sub_read_token。"
   fi
   read_token="$(sub_read_token)"
   [ -n "${read_token}" ] || read_token="${token}"
-  machine="$(sub_machine)"
+  machine="$(sub_machine)" || return 1
   file="$(sub_file)"
   [ -s "${file}" ] || {
     print_err "订阅文件不存在：${file}"
@@ -352,7 +520,16 @@ sub_tunnel_start() {
   return 0
 }
 
-sub_start() {
+sub_with_state_lock() {
+  local acquired=0 status=0
+  if ! lock_owned_by_self; then acquire_lock || return 1; acquired=1; fi
+  "$@" || status=$?
+  [ "$acquired" = 0 ] || release_lock || status=1
+  return "$status"
+}
+
+sub_start() { sub_with_state_lock sub_start_locked; }
+sub_start_locked() {
   sub_build_file || return 1
   if [ "$(sub_mode)" = "worker" ]; then
     sub_report || return 1
@@ -411,6 +588,8 @@ sub_status() {
   echo "订阅模式：$(sub_mode)"
   if [ "$(sub_mode)" = "worker" ]; then
     echo "Worker 域名：$(sub_worker_base 2>/dev/null || echo 未配置)"
+    echo "显示名称：$(sub_machine_display_name)"
+    echo "机器 ID：$(sub_machine_id)"
     echo "订阅机器：$(sub_machine)"
     echo "订阅链接：${url:-未生成}"
     return 0
@@ -418,6 +597,8 @@ sub_status() {
   if [ "$(sub_mode)" = "substore" ]; then
     echo "Sub-Store 后端：$(substore_base 2>/dev/null || echo 未配置)"
     echo "API 类型：$(substore_api 2>/dev/null || echo official)"
+    echo "显示名称：$(sub_machine_display_name)"
+    echo "机器 ID：$(sub_machine_id)"
     echo "订阅机器：$(sub_machine)"
     echo "共享模式：$( [ "$(manager_env_or_setting sub_shared '')" = 1 ] && echo "是 ($(substore_shared_name 2>/dev/null || echo 未配置))" || echo 否 )"
     echo "组合订阅：$(substore_collection 2>/dev/null || echo 未配置)"
@@ -432,6 +613,10 @@ sub_status() {
 }
 
 ensure_sub() {
+  sub_enabled || return 0
+  sub_with_state_lock ensure_sub_locked
+}
+ensure_sub_locked() {
   sub_enabled || return 0
   # BUG-10：内容生成失败时不得上报——否则会把上一轮的旧 links.txt 当成新内容
   # 推送到 Worker（hash 未变还会静默跳过），节点增删后订阅长期不同步。

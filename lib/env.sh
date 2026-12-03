@@ -28,6 +28,18 @@ TUIC_BIN="${TUIC_BIN:-/usr/local/bin/tuic-server}"
 HYSTERIA_BIN="${HYSTERIA_BIN:-/usr/local/bin/hysteria}"
 CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-/usr/local/bin/cloudflared}"
 SERVICE_NAME="${SERVICE_NAME:-xray-manager}"
+INSTALL_BIN="${INSTALL_BIN:-/usr/local/bin/xm}"
+MTP_BIN="${MTP_BIN:-/usr/local/bin/mtp}"
+UPSTREAM_ENV="${UPSTREAM_ENV:-${LIB_DIR}/upstream.env}"
+WATCHDOG_TARGET="${WATCHDOG_TARGET:-${BASE_DIR}/watchdog.sh}"
+WATCHDOG_SERVICE_NAME="${WATCHDOG_SERVICE_NAME:-${SERVICE_NAME}-watchdog}"
+WATCHDOG_TIMER_NAME="${WATCHDOG_TIMER_NAME:-${SERVICE_NAME}-watchdog.timer}"
+SYSTEMD_SERVICE_FILE="${SYSTEMD_SERVICE_FILE:-/etc/systemd/system/${SERVICE_NAME}.service}"
+SYSTEMD_WATCHDOG_SERVICE_FILE="${SYSTEMD_WATCHDOG_SERVICE_FILE:-/etc/systemd/system/${WATCHDOG_SERVICE_NAME}.service}"
+SYSTEMD_WATCHDOG_TIMER_FILE="${SYSTEMD_WATCHDOG_TIMER_FILE:-/etc/systemd/system/${WATCHDOG_TIMER_NAME}}"
+OPENRC_SERVICE_FILE="${OPENRC_SERVICE_FILE:-/etc/init.d/${SERVICE_NAME}}"
+DEFAULT_REALITY_SERVER="${DEFAULT_REALITY_SERVER:-pypi.org}"
+DEFAULT_TLS_SERVER="${DEFAULT_TLS_SERVER:-pypi.org}"
 TUIC_SERVICE_NAME="${TUIC_SERVICE_NAME:-xray-manager-tuic}"
 HYSTERIA_SERVICE_NAME="${HYSTERIA_SERVICE_NAME:-xray-manager-hysteria}"
 PID_FILE="${PID_FILE:-${RUNTIME_DIR}/xray.pid}"
@@ -58,9 +70,43 @@ _METADATA_PORTS=""
 _SYSTEM_PORTS=""
 _NET_TUNE_APPLIED=""
 
+# 独立发布恢复器在模块加载前执行；旧模块可能尚未完整还原。
+xm_release_preload_recovery() {
+  [ "${XM_RELEASE_RECOVERING:-0}" != 1 ] || return 0
+  local journal="${BASE_DIR}/.release-transaction" path owner mode allowed_uid=0
+  [ -e "$journal" ] || [ -L "$journal" ] || return 0
+  if [ "${XM_TEST_MODE:-0}" = 1 ]; then allowed_uid="$(id -u)" || return 1; fi
+  [ -d "$journal" ] && [ ! -L "$journal" ] &&
+    [ -f "$journal/engine.sh" ] && [ ! -L "$journal/engine.sh" ] || {
+      echo "发布恢复入口不是可信普通文件：$journal" >&2; return 1;
+    }
+  # 每个祖先均不可为链接；只有 root 拥有的 sticky 共享目录允许他人可写。
+  for path in "$journal/engine.sh" "${LIB_DIR}"; do
+    while :; do
+      [ ! -L "$path" ] || return 1
+      owner="$(stat -c %u "$path")" && mode="$(stat -c %a "$path")" || return 1
+      [ "$owner" = 0 ] || [ "$owner" = "$allowed_uid" ] || return 1
+      if [ "$((8#$mode & 0022))" -ne 0 ]; then
+        [ -d "$path" ] && [ "$owner" = 0 ] && [ "$((8#$mode & 01000))" -ne 0 ] || return 1
+      fi
+      [ "$path" != / ] || break
+      path="$(dirname "$path")"
+    done
+  done
+  # 当前 shell 与子进程故意使用相同路径值。
+  # shellcheck disable=SC2097,SC2098
+  BASE_DIR="${BASE_DIR}" LIB_DIR="${LIB_DIR}" LOCK_FILE="${LOCK_FILE}" \
+    INSTALL_BIN="${INSTALL_BIN:-/usr/local/bin/xm}" MTP_BIN="${MTP_BIN:-/usr/local/bin/mtp}" \
+    WATCHDOG_TARGET="${WATCHDOG_TARGET:-${BASE_DIR}/watchdog.sh}" \
+    UPSTREAM_ENV="${UPSTREAM_ENV:-${LIB_DIR}/upstream.env}" \
+    bash "$journal/engine.sh" --recover || return 1
+}
+
+xm_release_preload_recovery || return 1
+
 # 模块统一加载：source 顺序即依赖顺序，xm.sh / watchdog.sh / 安装校验共用。
 # 开发态优先读 SOURCE_ROOT（源码目录），否则读安装态 LIB_DIR。
-XM_MODULES=(env io fmt storage settings network cert core render links node-add node-spec node-auto node-cmd argo tune service sub sub-report install menu cli-add cli)
+XM_MODULES=(env io fmt storage settings network cert core render links node-add node-spec node-auto node-cmd argo tune service sub sub-report release install menu cli-add cli)
 
 xm_module_path() {
   local m="$1"
@@ -131,34 +177,47 @@ require_root() {
 }
 
 setup_common_traps() {
-  trap 'release_lock' EXIT
-  trap 'release_lock; exit 130' INT
-  trap 'release_lock; exit 143' TERM
+  trap 'finish_common_exit "$?" EXIT' EXIT
+  trap 'finish_common_exit 130 INT' INT
+  trap 'finish_common_exit 143 TERM' TERM
   trap 'handle_common_error "${BASH_SOURCE[1]:-${BASH_SOURCE[0]}}" "${BASH_LINENO[0]:-0}" "$?"' ERR
 }
 
+# ERR/EXIT/INT/TERM 只走一次；回滚失败独立报告，原失败/信号码不被覆盖。
+finish_common_exit() {
+  local exit_code="$1" reason="${2:-EXIT}" rollback_failed=0
+  [ "${_COMMON_FINISHING:-}" != "${BASHPID}" ] || exit "$exit_code"
+  _COMMON_FINISHING="${BASHPID}"
+  trap - ERR EXIT INT TERM
+  set +e
+  if declare -F lock_owned_by_self >/dev/null && lock_owned_by_self; then
+    if [ -n "${RELEASE_CHILD_PID:-}" ]; then
+      kill -TERM "$RELEASE_CHILD_PID" 2>/dev/null || true
+      wait "$RELEASE_CHILD_PID" 2>/dev/null || true
+    fi
+    if [ -d "${BASE_DIR}/.release-transaction" ] && declare -F release_restore >/dev/null; then
+      RELEASE_JOURNAL="${BASE_DIR}/.release-transaction"
+      [ "$exit_code" -ne 0 ] || exit_code=1
+      if release_restore; then rm -rf -- "$RELEASE_JOURNAL"; else rollback_failed=1; fi
+    fi
+    if [ -d "${STATE_TRANSACTION_DIR:-${BASE_DIR}/.state-transaction}" ]; then
+      # 未提交却正常退出同样是失败，不把回滚后的 exit 0 显示为成功。
+      [ "$exit_code" -ne 0 ] || exit_code=1
+      state_transaction_rollback || rollback_failed=1
+    fi
+    if ! release_lock; then
+      print_err "释放状态锁失败。"
+      [ "$exit_code" -ne 0 ] || exit_code=1
+    fi
+  fi
+  if [ "$rollback_failed" -ne 0 ]; then
+    print_err "${reason} 触发的恢复失败；保留原退出码 ${exit_code}，请检查持久事务材料。"
+  fi
+  exit "$exit_code"
+}
+
 handle_common_error() {
-  local source_file="$1"
-  local line_no="$2"
-  local exit_code="$3"
+  local source_file="$1" line_no="$2" exit_code="$3"
   print_err "命令执行失败：${source_file}:${line_no}"
-  # 事务回滚（auto_install 的 rep 窗口）：已清空旧节点但尚未提交时，
-  # 失败必须恢复备份，避免停留"旧节点消失、新配置未启动"的不一致状态（F-02）
-  # A07：子 shell（$(...) / 管道 / 后台任务）继承 LOCK_HELD 与 _AUTO_ROLLBACK_DIR，
-  # 但它们不拥有事务：既不能回滚，也不能释放父进程的锁，否则父流程会在无锁下继续写状态。
-  if declare -F lock_owned_by_self >/dev/null 2>&1 && ! lock_owned_by_self; then
-    print_err "子进程失败（不持有锁，已跳过回滚与解锁）。"
-    exit "${exit_code}"
-  fi
-  if [ -n "${_AUTO_ROLLBACK_DIR:-}" ] && [ -d "${_AUTO_ROLLBACK_DIR}" ]; then
-    print_err "检测到未提交的 rep 事务，正在自动恢复到安装前状态..."
-    local rollback_dir="${_AUTO_ROLLBACK_DIR}"
-    _AUTO_ROLLBACK_DIR=""
-    restore_snapshot "${rollback_dir}" || restore_latest_backup || true
-    reconcile_state || true
-    render_config || true
-    start_service || true
-  fi
-  release_lock
-  exit "${exit_code}"
+  finish_common_exit "$exit_code" ERR
 }

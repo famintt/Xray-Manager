@@ -47,10 +47,10 @@ umask 077
 
 REPO_OWNER="famintt"
 REPO_NAME="Xray-Manager"
-PROJECT_VERSION="v1.2.2"
-PACKAGE_NAME="xray-manager-v1.2.2.tar.gz"
+PROJECT_VERSION="v1.3.0"
+PACKAGE_NAME="xray-manager-v1.3.0.tar.gz"
 # 发布流程：scripts/build-release-bundle.sh 构建可复现 bundle，其 SHA256 与此处一致
-PACKAGE_SHA256="998051b2f53dd0683d24aca95b264325103c137790f37a101816fee42de0c9b0"
+PACKAGE_SHA256="8ad0ae513edbfd2b619acb1cf715af479e3b6b9b8ad76c811da709ff67e1af67"
 PACKAGE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${PROJECT_VERSION}/${PACKAGE_NAME}"
 
 INSTALL_BIN="/usr/local/bin/xm"
@@ -129,22 +129,21 @@ install_bundle() {
     exit 1
   fi
 
-  install -d -m 700 "$LIB_DIR" "$BASE_DIR"
-  # 先装共享库与 watchdog，最后装入口 xm
-  for lib_file in "${root_dir}"/lib/*.sh; do
-    install -m 0644 "$lib_file" "${LIB_DIR}/$(basename "$lib_file")"
-  done
-  install -m 0644 "${root_dir}/metadata/upstream.env" "${UPSTREAM_ENV}"
-  install -m 0755 "${root_dir}/scripts/watchdog.sh" "${WATCHDOG_PATH}"
-  install -m 0755 "${root_dir}/xm.sh" "${INSTALL_BIN}"
-  install -m 0755 "${root_dir}/mtp.sh" "${MTP_BIN}"
-
-  chmod 0755 "${INSTALL_BIN}" "${WATCHDOG_PATH}" "${MTP_BIN}"
-  chmod 0644 "${UPSTREAM_ENV}"
-  for lib_file in "${LIB_DIR}"/*.sh; do
-    chmod 0644 "$lib_file"
-  done
-  rm -rf "$tmpdir"
+  # 候选包使用统一事务引擎，并先恢复上次未完成的发布。
+  SOURCE_ROOT="$root_dir"
+  WATCHDOG_TARGET="$WATCHDOG_PATH"
+  . "$root_dir/lib/env.sh" || return 1
+  . "$root_dir/metadata/upstream.env" || return 1
+  xm_load_all || return 1
+  setup_common_traps
+  ensure_dependencies || return 1
+  init_storage || return 1
+  acquire_lock || return 1
+  local install_rc=0
+  release_apply_tree "$root_dir" || install_rc=$?
+  release_lock || install_rc=1
+  rm -rf -- "$tmpdir"
+  return "$install_rc"
 }
 
 resolve_action() {

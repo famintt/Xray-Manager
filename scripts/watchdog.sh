@@ -5,15 +5,15 @@ set -eEuo pipefail
 
 umask 077
 
-BASE_DIR="/usr/local/etc/xray-manager"
-LIB_DIR="/usr/local/lib/xray-manager"
-XRAY_BIN="/usr/local/bin/xray"
-CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
-CONFIG_FILE="${BASE_DIR}/config.json"
-RUNTIME_DIR="${BASE_DIR}/runtime"
-LOG_DIR="${BASE_DIR}/logs"
-SERVICE_NAME="xray-manager"
-PID_FILE="${RUNTIME_DIR}/xray.pid"
+BASE_DIR="${BASE_DIR:-/usr/local/etc/xray-manager}"
+LIB_DIR="${LIB_DIR:-/usr/local/lib/xray-manager}"
+XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
+CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-/usr/local/bin/cloudflared}"
+CONFIG_FILE="${CONFIG_FILE:-${BASE_DIR}/config.json}"
+RUNTIME_DIR="${RUNTIME_DIR:-${BASE_DIR}/runtime}"
+LOG_DIR="${LOG_DIR:-${BASE_DIR}/logs}"
+SERVICE_NAME="${SERVICE_NAME:-xray-manager}"
+PID_FILE="${PID_FILE:-${RUNTIME_DIR}/xray.pid}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_ROOT=""
@@ -416,7 +416,7 @@ write_metrics_line() {
   ts="$(date +%s 2>/dev/null || printf 0)"
   # F1：set -e 下必须用 || 捕获探活退出码，否则探活失败（1/2）时整行被吞，指标永不落盘
   singbox_probe_status || probe=$?
-  printf '{"ts":%s,"probe":%s}\n' "${ts}" "${probe}" >>"${RUNTIME_DIR}/metrics.jsonl" 2>/dev/null || true
+  printf '{"ts":%s,"probe":%s,"aux_ok":%s}\n' "${ts}" "${probe}" "${WATCHDOG_AUX_OK:-1}" >>"${RUNTIME_DIR}/metrics.jsonl" 2>/dev/null || true
   sz="$(wc -c <"${RUNTIME_DIR}/metrics.jsonl" 2>/dev/null | tr -d '[:space:]' || printf 0)"
   if [ -n "${sz}" ] && [ "${sz}" -gt 5242880 ]; then
     mv "${RUNTIME_DIR}/metrics.jsonl" "${RUNTIME_DIR}/metrics.jsonl.1" 2>/dev/null || true
@@ -434,10 +434,15 @@ fi
 ensure_log_rotation
 reconcile_state || true
 ensure_singbox
-ensure_aux_services || true
+WATCHDOG_AUX_OK=1
+if ! ensure_aux_services; then
+  WATCHDOG_AUX_OK=0
+  print_err "watchdog: sidecar 恢复失败（本轮退出码 1），其他保活检查继续。"
+fi
 reapply_net_tune_qdisc || true
 ensure_argo_nodes
 ensure_sub || true
 write_metrics_line
 sanitize_permissions
 release_lock
+[ "${WATCHDOG_AUX_OK}" = 1 ]

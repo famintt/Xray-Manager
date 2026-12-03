@@ -5,16 +5,14 @@ umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 export XM_TEST_MODE=1
-export BASE_DIR="${BASE_DIR:-/tmp/xm-smoke-state}"
+export BASE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xm-smoke.XXXXXX")"
+trap 'rm -rf -- "$BASE_DIR"' EXIT
 export LIB_DIR="${LIB_DIR:-${BASE_DIR}/lib}"
 # XR-18：旧值写死作者本机的 WSL 路径，换机器/换用户的 CI 直接失败。
 # 优先用调用方传入的 XRAY_BIN，其次仓库内 tests/bin/xray，最后退回 PATH。
 if [ -z "${XRAY_BIN:-}" ]; then
   if [ -x "${ROOT}/tests/bin/xray" ]; then
     XRAY_BIN="${ROOT}/tests/bin/xray"
-  elif [ -x "/mnt/d/AI/DSH/.sbm_test/xray-linux/xray" ]; then
-    # 开发机便捷路径（WSL 下的源码仓库同盘缓存；不存在时继续回退）
-    XRAY_BIN="/mnt/d/AI/DSH/.sbm_test/xray-linux/xray"
   elif command -v xray >/dev/null 2>&1; then
     XRAY_BIN="$(command -v xray)"
   else
@@ -26,7 +24,6 @@ export TUIC_BIN="${TUIC_BIN:-/bin/true}"
 export HYSTERIA_BIN="${HYSTERIA_BIN:-/bin/true}"
 unset XM_XHTTP_MODE
 
-rm -rf "${BASE_DIR}"
 mkdir -p "${BASE_DIR}"/{certs,logs,runtime,backups}
 
 # shellcheck source=/dev/null
@@ -43,7 +40,7 @@ check_eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (expected [$3], a
 # printf 收到 SIGPIPE 会让整条管道返回 141，断言随机变红（本文件历史上多次偶发）。
 check_contains() { if [[ "$2" == *"$3"* ]]; then pass "$1"; else fail "$1 (missing [$3])"; fi; }
 
-check_eq "版本" "$(cat VERSION)" "v1.2.2"
+check_eq "版本" "$(cat VERSION)" "v${SCRIPT_VERSION}"
 check_contains "UI 有 Sub-Store 选项" "$(cat interface/index.html)" 'value="substore"'
 check_contains "UI 有 Sub-Store API" "$(cat interface/index.html)" 'id="sub-api"'
 check_contains "UI 有 Sub-Store 共享名" "$(cat interface/index.html)" 'id="sub-shared-name"'
@@ -53,6 +50,10 @@ check_contains "worker.js 包含 substore" "$(cat interface/worker.js)" 'substor
 check_eq "sub_mode substore" "substore" "$(sub_mode=substore; sub_mode)"
 check_eq "substore_api 默认 official" "official" "$(unset -v sub_api; substore_api)"
 check_eq "substore_target 默认 SingBox" "SingBox" "$(unset -v sub_target; substore_target)"
+check_eq "official target 默认 sing-box" "sing-box" "$(unset -v sub_target; substore_official_target)"
+check_eq "official target SingBox 归一" "sing-box" "$(sub_target=SingBox; substore_official_target)"
+check_eq "official target ClashMeta 归一" "mihomo" "$(sub_target=ClashMeta; substore_official_target)"
+check_eq "official target auto 为空" "" "$(sub_target=auto; substore_official_target)"
 check_eq "sub_report_dir" "${BASE_DIR}/sub" "$(sub_report_dir)"
 check_eq "substore_links_file 复用 links.txt" "$(sub_links_file)" "$(substore_links_file)"
 r="$(mktemp)"; l="$(mktemp)"; o="$(mktemp)"

@@ -230,12 +230,15 @@ start_aux_one() {
   [ -f "$config" ] || return 0
   [ -x "$binary" ] || { print_err "${label} 二进制不存在：${binary}"; return 1; }
   port="$(aux_config_port "$config")" || return 1
-  if aux_listener_ready "$pid_file" "$binary" "$port"; then return 0; fi
-  kill_pid_file "$pid_file" "$binary" || return 1
+  # Stage before the ready shortcut: this also migrates legacy permissions for
+  # healthy processes, and staging errors must not kill a working instance.
   # 降权进程读不到 /usr/local/etc（部分系统 0700 root:root），因此把配置与证书
   # 暂存到 /var/lib/xray-manager/data 下再启动。
-  local staged_config="${DATA_PLANE_DIR}/$(basename "$config")"
+  local staged_config
+  staged_config="${DATA_PLANE_DIR}/$(basename "$config")" || return 1
   stage_data_plane_config "$config" "$staged_config" "$fmt" || { print_err "${label} 配置暂存失败：${config}"; return 1; }
+  if aux_listener_ready "$pid_file" "$binary" "$port"; then return 0; fi
+  kill_pid_file "$pid_file" "$binary" || return 1
   rotate_log_file "$log_file" || true
   if [ "$port" -lt 1024 ]; then low_port=1; fi
   mem_limit="$(go_mem_limit_value)" || return 1
@@ -290,6 +293,6 @@ stop_aux_services() {
 }
 
 ensure_aux_services() {
-  ensure_aux_cores_for_nodes || return 1
-  start_aux_services
+  ensure_aux_cores_for_nodes || { print_err "sidecar 核心准备失败，无法恢复服务。"; return 1; }
+  start_aux_services || { print_err "sidecar 配置暂存或启动失败，请检查数据目录权限及 sidecar 日志。"; return 1; }
 }

@@ -253,45 +253,15 @@ probe_edge_family() {
   command_exists curl && curl -fsS --max-time 4 "https://region1.v2.argotunnel.com" >/dev/null 2>&1
 }
 
-cloudflared_latest_release_json() {
-  if [ -n "${CLOUDFLARED_LATEST_CACHE}" ]; then
-    printf '%s' "${CLOUDFLARED_LATEST_CACHE}"
-    return 0
-  fi
-
-  local json
-  json="$(curl -fsSL --retry 3 --retry-delay 2 --max-time 30 -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" 2>/dev/null || true)"
-  [ -n "${json}" ] || return 1
-
-  CLOUDFLARED_LATEST_CACHE="${json}"
-  printf '%s' "${json}"
-}
-
-# 一次拿到最新版本与目标资产 digest（可能为空）：GitHub API 优先，jsdelivr 仅能提供版本号。
-# 输出 "版本 digest"，digest 不可得时只输出 "版本 "（尾随空格）——调用方不得把
-# 其他版本的固定 digest 套到最新版上校验。
+# 仅跟随公开 Release 网页重定向，不调用 GitHub REST/GraphQL API。
+# 网页不提供可信资产摘要：只返回版本；安装器仍按固定摘要回退。
 cloudflared_latest_info() {
-  local json version digest jsdelivr_json tag
-  if [ -n "${CLOUDFLARED_LATEST_CACHE}" ]; then
-    json="${CLOUDFLARED_LATEST_CACHE}"
-  else
-    json="$(cloudflared_latest_release_json 2>/dev/null || true)"
-  fi
-  if [ -n "${json}" ]; then
-    version="$(printf '%s' "${json}" | jq -r '.tag_name // empty' 2>/dev/null || true)"
-    if [ -n "${version}" ]; then
-      digest="$(printf '%s' "${json}" | jq -r --arg name "${1:-}" \
-        '.assets[]? | select(.name == $name) | .digest // empty' 2>/dev/null | sed 's/^sha256://' || true)"
-      printf '%s %s' "${version}" "${digest}"
-      return 0
-    fi
-  fi
-  # GitHub API 不可达：jsdelivr 只能给版本，digest 留空由安装器决定回退/降级
-  jsdelivr_json="$(curl -fsSL --retry 1 --max-time 15 "https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared" 2>/dev/null || true)"
-  tag="$(printf '%s' "${jsdelivr_json}" | jq -r '.versions[]? | select(type == "string" and test("^[0-9]{4}\\.[0-9]+\\.[0-9]+$"))' 2>/dev/null | head -n 1 || true)"
-  if [ -n "${tag}" ]; then
-    printf '%s ' "${tag}"
+  local resolved tag
+  resolved="$(curl -fsSL --retry 1 --connect-timeout 10 --max-time 30 \
+    -o /dev/null -w '%{url_effective}' "https://github.com/cloudflare/cloudflared/releases/latest" 2>/dev/null)" || return 1
+  if [[ "$resolved" =~ ^https://github\.com/cloudflare/cloudflared/releases/tag/([0-9]{4}\.[0-9]+\.[0-9]+)$ ]]; then
+    tag="${BASH_REMATCH[1]}"
+    printf '%s ' "$tag"
     return 0
   fi
   return 1
@@ -414,11 +384,13 @@ restart_all_argo_nodes() {
   # 9.3:jq 批量化——一次 bulk 拿到全部 (tag, protocol)，替代逐 tag node_value
   # node_meta_bulk 输出 4 列(key/protocol/port/argo_mode)：用占位列吸收多余字段，
   # 否则尾列拼接进 protocol 导致永远匹配不上 vless-argo（F-09）
-  local tag protocol _port _argo
+  local tag protocol _port _argo metadata status=0
+  metadata="$(node_meta_bulk)" || return 1
   while IFS=$'\t' read -r tag protocol _port _argo; do
     [ -n "${tag}" ] || continue
     case "${protocol}" in *-argo) ;; *) continue ;; esac
-    # 单个隧道启动失败不影响其余隧道与调用方
-    start_argo_node "$tag" || print_warn "Argo 隧道 ${tag} 启动失败。"
-  done < <(node_meta_bulk)
+    # 尝试其余隧道，同时把任一失败传回事务验收。
+    start_argo_node "$tag" || { print_warn "Argo 隧道 ${tag} 启动失败。"; status=1; }
+  done <<<"$metadata"
+  return "$status"
 }

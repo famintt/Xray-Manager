@@ -89,16 +89,20 @@ sub_token='<Sub-Store Admin Token，可选>' \
 sub_api='cloudflare' \
 sub_machine='my-node' \
 sub_shared=1 \
+sub_shared_cas=etag \
 sub_shared_name='xm-shared' \
 sub_target='SingBox' \
 bash <(curl -fsSL .../install.sh) rep
 ```
 
-- `sub_domain` 填 Sub-Store 后端根地址，不要带 `/api` 或 `/download`；
-- `sub_api=official` 使用官方 `/api/sub/:name`；`sub_api=cloudflare` 使用 Cloudflare-native `/api/sources/:name`，下载链接由 `/api/link/source/:name` 生成；
+- `sub_domain` 默认必须为 HTTPS 后端根地址，不要带 `/api` 或 `/download`；拒绝控制字符、URL 凭据、query 与 fragment。仅可信网络确需 HTTP 时，同时显式设置 `sub_allow_http=1` 与精确主机允许列表 `sub_http_allowed_hosts`；不会对 loopback 隐式放行；
+- `sub_api=official` 使用官方 `/api/sub/:name`（官方生产器名区分大小写，`SingBox` 归一成 `sing-box`，`ClashMeta` → `mihomo`）；`sub_api=cloudflare` 使用 Cloudflare-native `/api/sources/:name`，下载链接由 `/api/link/source/:name` 生成；
+- `sub_target=auto` 时下载链接省略 `?target=`，官方后端按客户端 UA 返回对应格式；
 - `sub_token` 可选，填写后作为 `Authorization: Bearer` 发送；
-- `sub_shared=1` 时所有机器写入同一个共享订阅，名称由 `sub_shared_name` 指定；否则每台机器写自己的 `sub_machine`；
-- 写入前会读取并合并他机行，只替换本机同端点旧行；写入后连续 GET 三次校验，失败不会记录成功状态；
+- `sub_shared=1` 时所有机器写入 `sub_shared_name`。必须确认后端强制执行 `If-Match` / `If-None-Match` 后再设置 `sub_shared_cas=etag`；仅返回 ETag 不构成条件写保证。后端不支持时请关闭共享，改为每机独立订阅；
+- 共享更新要求强 ETag，创建使用 `If-None-Match: *`；409/412 最多三轮重新读取合并。只替换上次确认成功的完整本机行，不按同名、域名或 IP 删除；读取验证失败不记录成功状态；
+- 新实例生成私有持久随机 ID，显示名称与路由 key 分离；已有显式 `sub_machine` / 旧路由继续保留。成功行快照按后端地址、API 和订阅名隔离，避免换后端时误删；
+- `sub_report_token` 与 `sub_read_token` 可分别配置，原始大小写会保留；
 - 相关命令：`xm sub url`、`xm sub status`、`xm sub stop`。
 
 ## CDN 与 Argo
@@ -132,12 +136,14 @@ bash <(curl -fsSL .../install.sh) rep
 
 ## 网络调优
 
-默认启用 `BBR + fq`，不测速、不按带宽推断：
+默认关闭，仅 `net_tune=1/on/yes/true` 显式启用运行时调优，不测速、不按带宽推断。已有持久设置仍按显式值处理：
 
 - TCP 缓冲按内存：`<256MB` 用 16MB，`>=256MB` 用 32MB。
 - `tcp_mem` 按 `max=min(RAM/4,128MB)`（下限 16MB）、`low=max/4`、`pressure=max/2`。
 - 收发默认 256KB，并设置 `netdev_max_backlog=8192`、`somaxconn=4096`、`tcp_max_syn_backlog=8192`、`tcp_fastopen=3`、`tcp_mtu_probing=1`、`tcp_tw_reuse=1`、`ip_local_port_range=10000 65535`、`tcp_slow_start_after_idle=0`；不设 `tcp_notsent_lowat`。
-- 持久化到 `/etc/sysctl.d/99-xray-manager-net-tune.conf`；菜单 **8. BBR+FQ+统一网络调优** 可重新应用或查看当前值。
+- 每次变更前在私有 `network-tune/state.json` 原子记录原值与己方目标值；菜单 **8** 提供只读计划、应用、状态和条件还原。仅当前值仍属于本次调优时还原，外部改动保留并报冲突；
+- 不自动替换无法完整还原的 qdisc，不写入或删除共享 `sysctl.d` / `modules-load.d` 文件；仅在内核已提供 BBR 时切换。无旧版快照时不猜测历史原值；运行时设置重启后不保证持续；
+- 卸载先执行条件还原；存在冲突时取消卸载并保留快照。
 
 ## 常用命令
 
@@ -193,6 +199,8 @@ tests/smoke.sh                冒烟测试
 
 ### 2026-11-03 NAT 实测记录
 
+以下为历史记录，不是 v1.3.0 的本轮线上验收，也不保证这些主机当前仍保持相同状态。
+
 | 主机 | Vision | XHTTP | TUIC | HY2 | Argo WS | 备注 |
 |---|---|---|---|---|---|---|
 | CA-Oracle-nat | 204 | 204 | TCP+UDP | TCP+UDP | 204 | 5 节点内存约 57MB |
@@ -213,7 +221,18 @@ tests/smoke.sh                冒烟测试
 - JP1/JP2/FRA 的 Vision/XHTTP 公网 TCP 也无 TLS 响应，说明不仅是 UDP 问题，而是对应 TCP 端口未真正转发；Argo 仍可用是因为它走 Cloudflare 出站，不依赖入站映射。
 - 128MB/1vCPU 主机实测可稳定运行 5 节点（Xray + TUIC + HY2 + cloudflared），内存约 40–67MB；仍建议逐台部署并观察 `free -m`。
 
-## v1.2.0 整改清单（安全 / 可靠性）
+## v1.3.0 报告整改
+
+本轮以 2026-12-03 的 SBM/Xray-Manager 审计报告为依据，针对现有实现升级：
+
+- 完整发布事务覆盖 xm、mtp、全部新旧模块、元数据、watchdog、已知核心与服务单元；预检、逐文件原子替换、候选运行验证、失败回滚，保留独立恢复引擎处理下次启动恢复。需要 `flock`；恢复失败保留日志，不显示成功。
+- `rep` / `ins` 在停止或清空前注册持久状态事务，完整保存节点、密钥、配置、证书、sidecar 和订阅状态；EXIT/INT/TERM 回滚，SIGKILL 后下次持锁入口恢复。mkdir 锁按 PID 启动身份判断，不按年龄回收活锁。
+- sidecar 配置树改为 root 所有、组只读，使用可信 `mktemp`，拒绝证书/配置符号链接及硬链接；watchdog 的严格只读边界明确允许真实数据目录。高端口进程清空能力，低端口仅保留绑定能力；Xray 主核心与 BusyBox 低端口 root 回退仍是已知边界。
+- 证书 SAN 优先，CN 仅在没有 SAN 时回退，通配符只匹配一层；显式自定义证书失败不会降级自签。服务、Argo、订阅失败向上传播。
+- 共享订阅、身份、URL、令牌、调优及前端关闭态行为按上文收紧；运行时升级发现改用公共 Release 页面重定向，不调用 GitHub REST/GraphQL API。
+- 本轮只做 WSL/Linux 隔离测试和打包验证，保留上游核心版本钉选，不自动推送或操作真实 VPS；具体通过结果及未覆盖项见 `docs/AUDIT-UPGRADE.md`。
+
+## v1.2.0 历史整改清单（安全 / 可靠性）
 
 本节对应 `XM` 审计文档（基线 v1.1.3）的整改项，均为服务端代码级修复，不改变已有节点配置与链接格式。
 
@@ -233,7 +252,7 @@ tests/smoke.sh                冒烟测试
 - **XR-10 sidecar 配置生成**：TUIC / Hysteria2 配置改为临时目录生成再原子替换；生成前校验端口、密码、证书与私钥是否配对（证书/私钥错配会"进程起得来但握手必失败"）。
 - **XR-12 watchdog**：加载 `metadata/upstream.env`；重启命令改为固定分支（`systemd` / `openrc` / `standalone`），去掉 `eval`；`cache.db` 只在 Xray 未运行时清理。
 - **XR-13 对账保护**：`config.json` 损坏或缺表时不再当作"节点不存在"而删除记录，改为告警跳过。
-- **XR-14 版本切换与卸载**：释放包按整体回滚安装（任一文件失败则回滚已替换文件）；`latest_tag` 加 `vX.Y.Z` 校验；卸载先释放锁再删目录，只清本实例资源（不再 `pkill darkhttpd`）。
+- **XR-14 版本切换与卸载**：历史整改目标为整包回滚，审计发现实现不完整，已在 v1.3.0 补齐持久发布事务；`latest_tag` 加 `vX.Y.Z` 校验；卸载先释放锁再删目录，只清本实例资源（不再 `pkill darkhttpd`）。
 - **XR-15 调试产物**：配置校验失败的文件写到 `logs/`（0600），不再落 `/tmp`。
 - **XR-17 / XR-18**：`sub_mode` 未显式传入时不覆写既有 worker 配置；Argo 优选地址为空时回退隧道域名；测试不再依赖固定 `/mnt/d` 路径。
 
@@ -248,7 +267,7 @@ tests/smoke.sh                冒烟测试
 
 1. **数据面目录父级权限**：`/var/lib/xray-manager` 由 `mkdir` 继承 umask 生成 `0700 root:root`，
    降权进程连目录都穿不过去，sidecar 报 `open .../hysteria.yaml: permission denied`。
-   现在父目录固定 `0750 root:<数据面组>`，真正的数据目录仍是 `0700 <数据面用户>`。
+   当时修复了父目录穿越权限；v1.3.0 进一步将父目录和数据目录统一为 `0750 root:<数据面组>`，配置/私钥为 `0640 root:<数据面组>`，数据面用户仅可读取。
 2. **BusyBox setpriv 无 `--reuid`**：Alpine/BusyBox 的 `setpriv` 只有 `--nnp/--inh-caps`，
    直接传 `--reuid` 会 `unrecognized option`。现在先探测 util-linux 能力，否则回退
    `su -s /bin/sh -c 'exec ...' <用户>`，低端口场景才退回 root 并告警。

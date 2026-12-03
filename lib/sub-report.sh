@@ -4,14 +4,32 @@
 # PATCH 返回 success(res, newSub)，创建撞键为 DUPLICATE_KEY。
 substore_base() {
   local base
-  base="$(manager_env_or_setting sub_domain '')"
+  base="$(manager_env_or_setting_raw sub_domain ''; printf '.')" || return 1
+  base="${base%.}"
   [ -n "$base" ] || return 1
-  case "$base" in http://* | https://*) ;; *) base="https://$base" ;; esac
-  printf '%s' "${base%/}"
+  sub_validate_base_url "$base"
 }
 substore_token() { manager_env_or_setting sub_token ''; }
 substore_api() { manager_env_or_setting sub_api official; }
 substore_target() { manager_env_or_setting sub_target SingBox; }
+# 官方 Sub-Store 的生产器名称区分大小写（SingBox 不是合法 target，只能是
+# sing-box/singbox）；这里把界面里的写法统一折算成官方值。
+# 返回空串表示 auto：不写 target 参数，由后端按客户端 UA 自动选择。
+substore_official_target() {
+  local target="${sub_target:-}"
+  if [ -z "$target" ] && [ -r "${SETTING_FILE:-}" ]; then
+    target="$(jq -r '.sub_target // empty' "${SETTING_FILE}" 2>/dev/null | tr -d '\r')" || target=""
+  fi
+  [ -n "$target" ] || target='SingBox'
+  case "$target" in
+  auto | AUTO | Auto | ua | UA) printf '%s' '' ;;
+  SingBox | singbox | sing-box) printf 'sing-box' ;;
+  ClashMeta | clashmeta | Clash | clash | mihomo | Mihomo) printf 'mihomo' ;;
+  V2Ray | v2ray | v2) printf 'v2ray' ;;
+  JSON | json) printf 'json' ;;
+  *) printf '%s' "$target" ;;
+  esac
+}
 substore_collection() { manager_env_or_setting sub_collection ''; }
 # 上报目录由当前管理器的 links.txt 位置决定，兼容 sbm 的 sub/、mm 的
 # sub-private/ 与 xm 的 sub/，不硬编码目录。
@@ -49,14 +67,7 @@ sub_report_lock_acquire() {
         print_err '等待订阅上报锁超时（另一上报正在进行）。'
         return 1
       fi
-      local age
-      age="$(stat -c %Y "$(sub_report_lock_dir)" 2>/dev/null || printf 0)"
-      now="$(date +%s)"
-      if [ "$((now - age))" -gt "$(( ${SUB_REPORT_LOCK_TIMEOUT:-60} * 4 ))" ]; then
-        print_warn '检测到陈旧上报锁目录，强制清除。'
-        rm -rf -- "$(sub_report_lock_dir)"
-        continue
-      fi
+      # 无 flock 时宁可超时；仅凭年龄不能证明活跃的上报已经死亡。
       sleep 1
     done
   fi
@@ -73,7 +84,14 @@ sub_report_lock_release() {
   fi
   SUB_REPORT_LOCK_HELD=0
 }
-substore_last_uploaded_file() { printf '%s/last-uploaded.txt' "$(sub_report_dir)"; }
+substore_last_uploaded_file() {
+  # 成功快照按后端/适配器/目标分区，避免切换上报目标后误认行归属。
+  if [[ "${SUB_UPLOAD_SNAPSHOT_KEY:-}" =~ ^[a-f0-9]{64}$ ]]; then
+    printf '%s/last-uploaded-%s.txt' "$(sub_report_dir)" "$SUB_UPLOAD_SNAPSHOT_KEY"
+  else
+    printf '%s/last-uploaded.txt' "$(sub_report_dir)"
+  fi
+}
 substore_shared_name() {
   local name
   name="$(manager_env_or_setting sub_shared_name '')"
@@ -162,12 +180,13 @@ print_verify_diff() {
 }
 # 验证完整合并结果（含他机行及顺序），不是只检查本机存在。
 sub_verify_remote() {
-  local decoded result=1
+  local decoded result=1 shared="${4:-${SUB_VERIFY_SHARED:-0}}"
   decoded="$(mktemp)" || return 1
   if sub_remote_content "$1" "${3:-}" >"$decoded"; then
-    if jq -en --rawfile actual "$decoded" --rawfile expected "$2" '
+    if jq -en --arg shared "$shared" --rawfile actual "$decoded" --rawfile expected "$2" '
       def lines: gsub("\r\n"; "\n") | split("\n") | map(select(length > 0));
-      ($actual | lines) == ($expected | lines)
+      ($actual | lines) as $a | ($expected | lines) as $e
+      | if $shared == "1" then ($e - $a | length) == 0 else $a == $e end
     ' >/dev/null 2>&1; then result=0; fi
   fi
   rm -f "$decoded"
@@ -250,8 +269,8 @@ sub_node_identity() {
 }
 sub_merge_lines() {
   # $1 remote, $2 local snapshot, $3 previous successful local snapshot.
-  local line SUB_NODE_NAME SUB_NODE_ENDPOINT
-  local -A previous=() names=() endpoints=() new_lines=() name_endpoints=()
+  local line
+  local -A previous=() new_lines=()
   [ -r "$1" ] && [ -r "$2" ] || return 1
   if [ -e "$3" ]; then
     [ -r "$3" ] || return 1
@@ -263,30 +282,13 @@ sub_merge_lines() {
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"; [ -n "$line" ] || continue
     new_lines["$line"]=1
-    sub_node_identity "$line"
-    [ -z "$SUB_NODE_NAME" ] || names["$SUB_NODE_NAME"]=1
-    if [ -n "$SUB_NODE_ENDPOINT" ]; then
-      endpoints["$SUB_NODE_ENDPOINT"]=1
-      # 同名节点可能来自不同机器；记住本机直连端点以便区分。
-      [ -z "$SUB_NODE_NAME" ] || name_endpoints["$SUB_NODE_NAME"]="$SUB_NODE_ENDPOINT"
-    fi
+    # 节点名、域名和 IP:port 都不是跨机器的所有权证明。
   done <"$2"
   [ "${#new_lines[@]}" -gt 0 ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"; [ -n "$line" ] || continue
     [ -z "${previous[$line]:-}" ] && [ -z "${new_lines[$line]:-}" ] || continue
-    sub_node_identity "$line"
-    # 直连端点相同 = 同一台机器的旧行，删掉后由本机新行替换。
-    if [ -n "$SUB_NODE_ENDPOINT" ] && [ -n "${endpoints[$SUB_NODE_ENDPOINT]:-}" ]; then continue; fi
-    # 仅名字相同不足以判定为他机旧行：共享订阅里多台 VPS 常用相同节点名。
-    # 两边都能确定直连端点且不同 → 另一台机器的节点，保留。
-    if [ -n "$SUB_NODE_NAME" ] && [ -n "${names[$SUB_NODE_NAME]:-}" ]; then
-      local local_endpoint="${name_endpoints[$SUB_NODE_NAME]:-}"
-      if [ -z "$local_endpoint" ] || [ -z "$SUB_NODE_ENDPOINT" ] ||
-         [ "$local_endpoint" = "$SUB_NODE_ENDPOINT" ]; then
-        continue
-      fi
-    fi
+    # 只移除上次已确认由本机上传的完整行；未知归属的同名行一律保留。
     printf '%s\n' "$line"
   done <"$1"
   # 本机去重后追加在末尾；他机重复行也原样保留。
@@ -321,7 +323,7 @@ sub_load_http_timeouts() {
 sub_http() {
   # 不自动重试写请求：无条件重复 PATCH 可能覆盖其他 VPS 的并发更新。
   local method="$1" url="$2" header="$3" response="$4"
-  local -a args=(-sS --connect-timeout "${SUB_CONNECT_TIMEOUT:-20}" --max-time "${SUB_REQUEST_TIMEOUT:-120}" -o "$response" -w '%{http_code}' -H "@$header")
+  local -a args=(-sS --connect-timeout "${SUB_CONNECT_TIMEOUT:-20}" --max-time "${SUB_REQUEST_TIMEOUT:-120}" -o "$response" -D "${response}.headers" -w '%{http_code}' -H "@$header")
   if [ "$method" = GET ]; then args+=(--retry 2 --retry-delay 2)
   else args+=(-X "$method" --data-binary "@$5"); fi
   curl "${args[@]}" "$url" 2>/dev/null
@@ -332,8 +334,9 @@ sub_http_write() {
   local status rc=0 attempt
   status="$(sub_http "$method" "$url" "$header" "$response" "$payload")" || rc=$?
   if [ "$rc" = 28 ]; then
+    sed -E '/^[Ii][Ff]-([Mm]atch|[Nn]one-[Mm]atch):/d' "$header" >"${response}.read-header" || return 1
     for attempt in 1 2; do
-      status="$(sub_http GET "$read_url" "$header" "$response")" || status=000
+      status="$(sub_http GET "$read_url" "${response}.read-header" "$response")" || status=000
       if [ "$status" = 200 ] && sub_verify_remote "$response" "$merged" "$name"; then
         printf '200'; return 0
       fi
@@ -342,6 +345,28 @@ sub_http_write() {
   fi
   [ "$rc" = 0 ] || return "$rc"
   printf '%s' "$status"
+}
+# ETag 的出现不代表后端实现了 CAS；须由管理员确认条件写语义后明确启用。
+sub_shared_write_guard() {
+  [ "$1" = 1 ] || return 0
+  if [ "$(manager_env_or_setting sub_shared_cas '')" != etag ]; then
+    print_err '共享全量上报需要后端强制条件写并显式设置 sub_shared_cas=etag；否则请按 machine_id 独立上报并在服务端聚合。'
+    return 1
+  fi
+}
+sub_conditional_headers() {
+  local shared="$1" method="$2" response_headers="$3" header="$4" etag
+  [ "$shared" = 1 ] || return 0
+  if [ "$method" = POST ]; then
+    printf 'If-None-Match: *\n' >>"$header"
+    return
+  fi
+  etag="$(awk 'tolower($0) ~ /^etag:/ {sub(/^[^:]*:[ \t]*/, ""); sub(/\r$/, ""); value=$0} END {print value}' "$response_headers")" || return 1
+  if ! [[ "$etag" =~ ^\"[!#-~]*\"$ ]] || [[ "$etag" == *'"'*'"'*'"'* ]]; then
+    print_err '共享订阅缺少有效强 ETag，拒绝无条件覆盖。'
+    return 1
+  fi
+  printf 'If-Match: %s\n' "$etag" >>"$header"
 }
 sub_write_payload() {
   jq -n --arg name "$1" --rawfile content "$2" '{name:$name,source:"local",content:$content}' >"$3"
@@ -361,7 +386,9 @@ sub_dedup_retry() {
 }
 # 子 shell 隔离清理 trap；失败不得写成功状态/hash。
 sub_report_substore_upload() (
-  local name="$1" shared="$2" base token file work status method hash url attempt verified=0
+  local name="$1" shared="$2" base token file work status method hash url attempt verified=0 cas_attempt SUB_UPLOAD_SNAPSHOT_KEY
+  local SUB_VERIFY_SHARED="$2"
+  sub_shared_write_guard "$shared" || return 1
   base="$(substore_base)" || { print_err 'Sub-Store 缺少后端地址。'; return 1; }
   command_exists curl && command_exists jq || { print_err 'Sub-Store 上报需要 curl 和 jq。'; return 1; }
   sub_load_http_timeouts || return 1
@@ -375,7 +402,10 @@ sub_report_substore_upload() (
   {
     printf 'Content-Type: application/json\n'
     if [ -n "$token" ]; then printf 'Authorization: Bearer %s\n' "$token"; fi
-  } >"$work/header"
+  } >"$work/auth-header"
+  SUB_UPLOAD_SNAPSHOT_KEY="$(sub_content_hash <(printf '%s\n' "$base" "$(substore_api)" "$name"))" || return 1
+  for cas_attempt in 1 2 3; do
+  cp -- "$work/auth-header" "$work/header" || return 1
   status="$(sub_http GET "$base/api/sub/$(url_encode "$name")" "$work/header" "$work/response")" || status=000
   method=PATCH
   if [ "$status" = 200 ]; then
@@ -387,6 +417,7 @@ sub_report_substore_upload() (
   }; then
     method=POST; : >"$work/remote"
   elif [ "$status" = 500 ] || [ "$status" = 502 ] || [ "$status" = 503 ] || [ "$status" = 504 ]; then
+    [ "$shared" != 1 ] || { print_err '共享订阅读取失败，无法获取资源版本，拒绝写入。'; return 1; }
     # Sub-Store 某些版本在订阅缺失时会抛 500（getSubscription 自身 delete bug），
     # 单靠错误码无法区分“不存在”和“读取失败”。用 GET /api/subs 列表二次判定：
     # 明确不存在 → POST 新建；明确存在 → 从列表取 content 作为合并基线；不可判定 → 放弃写入。
@@ -410,6 +441,7 @@ sub_report_substore_upload() (
       print_err "读取远端订阅失败（HTTP $status，列表 HTTP $list_status），放弃写入。"; return 1
     fi
   fi
+  sub_conditional_headers "$shared" "$method" "$work/response.headers" "$work/header" || return 1
   sub_merge_lines "$work/remote" "$work/local" "$(substore_last_uploaded_file)" >"$work/merged" || {
     print_err '合并订阅失败，放弃写入。'; return 1;
   }
@@ -417,6 +449,10 @@ sub_report_substore_upload() (
   url="$base/api/sub/$(url_encode "$name")"
   [ "$method" != POST ] || url="$base/api/subs"
   status="$(sub_http_write "$method" "$url" "$base/api/sub/$(url_encode "$name")" "$work/header" "$work/response" "$work/payload" "$work/merged" "$name")" || status=000
+  if [ "$shared" = 1 ] && { [ "$status" = 409 ] || [ "$status" = 412 ] || sub_response_error "$work/response" DUPLICATE_KEY; }; then
+    if [ "$cas_attempt" = 3 ]; then print_err '共享订阅连续冲突，未记录成功；请稍后重试。'; return 1; fi
+    continue
+  fi
   if [ "$status" != 000 ] && [ "$method" = POST ] && sub_response_error "$work/response" DUPLICATE_KEY; then
     print_warn '订阅已存在，重新读取并合并后 PATCH。'
     status="$(sub_dedup_retry "$name" "$work/header" "$work/response" "$work/merged" \
@@ -428,6 +464,9 @@ sub_report_substore_upload() (
       ! sub_remote_content "$work/response" "$name" >/dev/null; then
     print_err "Sub-Store 写入失败（HTTP $status 或响应 schema 错误）。"; return 1
   fi
+  break
+  done
+  cp -- "$work/auth-header" "$work/header" || return 1
   for attempt in 1 2 3; do
     # 带 no-cache 头绕过面板/CDN 的 GET 缓存，读到 PATCH 后的最新内容
     printf "Cache-Control: no-cache\nPragma: no-cache\n" >"$work/verify-header"
@@ -448,7 +487,12 @@ sub_report_substore_upload() (
   fi
   hash="$(sub_content_hash "$work/local")" || return 1
   [ -n "$hash" ] || return 1
-  url="$base/download/$(url_encode "$name")?target=$(url_encode "$(substore_target)")"
+  official_target="$(substore_official_target)"
+  if [ -n "$official_target" ]; then
+    url="$base/download/$(url_encode "$name")?target=$(url_encode "$official_target")"
+  else
+    url="$base/download/$(url_encode "$name")"
+  fi
   cp -- "$work/local" "$(substore_last_uploaded_file)" || return 1
   chmod 600 "$(substore_last_uploaded_file)" || return 1
   printf '%s\n' "$url" >"$(sub_url_file)" || return 1
@@ -480,7 +524,9 @@ substore_native_target() {
 # 它的 local source API 是 /api/sources/:name，下载链接由 /api/link/source/:name 生成，
 # 不存在官方 Sub-Store 的 /api/sub/:name 与 /download/:name?target=。
 sub_report_substore_native_upload() (
-  local name="$1" shared="$2" base token file work status method hash url attempt verified=0
+  local name="$1" shared="$2" base token file work status method hash url attempt verified=0 cas_attempt SUB_UPLOAD_SNAPSHOT_KEY
+  local SUB_VERIFY_SHARED="$2"
+  sub_shared_write_guard "$shared" || return 1
   base="$(substore_base)" || { print_err 'Sub-Store 缺少后端地址。'; return 1; }
   command_exists curl && command_exists jq || { print_err 'Sub-Store 上报需要 curl 和 jq。'; return 1; }
   sub_load_http_timeouts || return 1
@@ -494,7 +540,10 @@ sub_report_substore_native_upload() (
   {
     printf 'Content-Type: application/json\n'
     if [ -n "$token" ]; then printf 'Authorization: Bearer %s\n' "$token"; fi
-  } >"$work/header"
+  } >"$work/auth-header"
+  SUB_UPLOAD_SNAPSHOT_KEY="$(sub_content_hash <(printf '%s\n' "$base" "$(substore_api)" "$name"))" || return 1
+  for cas_attempt in 1 2 3; do
+  cp -- "$work/auth-header" "$work/header" || return 1
   status="$(sub_http GET "$base/api/sources/$(url_encode "$name")" "$work/header" "$work/response")" || status=000
   method=PATCH
   if [ "$status" = 200 ]; then
@@ -507,6 +556,7 @@ sub_report_substore_native_upload() (
   else
     print_err "读取 Sub-Store source 失败（HTTP $status），放弃写入。"; return 1
   fi
+  sub_conditional_headers "$shared" "$method" "$work/response.headers" "$work/header" || return 1
   sub_merge_lines "$work/remote" "$work/local" "$(substore_last_uploaded_file)" >"$work/merged" || {
     print_err '合并订阅失败，放弃写入。'; return 1;
   }
@@ -517,6 +567,10 @@ sub_report_substore_native_upload() (
   else
     jq -n --rawfile content "$work/merged" '{content:$content}' >"$work/payload" || return 1
     status="$(sub_http PATCH "$base/api/sources/$(url_encode "$name")" "$work/header" "$work/response" "$work/payload")" || status=000
+  fi
+  if [ "$shared" = 1 ] && { [ "$status" = 409 ] || [ "$status" = 412 ]; }; then
+    if [ "$cas_attempt" = 3 ]; then print_err '共享 source 连续冲突，未记录成功；请稍后重试。'; return 1; fi
+    continue
   fi
   if [ "$status" = 409 ] && [ "$method" = POST ]; then
     # 并发创建撞键：重新读取基线、合并后改 PATCH，绝不直接覆盖旧内容。
@@ -530,6 +584,9 @@ sub_report_substore_native_upload() (
   if [ "$status" != 200 ] && [ "$status" != 201 ]; then
     print_err "Sub-Store source 写入失败（HTTP $status）。"; return 1
   fi
+  break
+  done
+  cp -- "$work/auth-header" "$work/header" || return 1
   for attempt in 1 2 3; do
     printf "Cache-Control: no-cache\nPragma: no-cache\n" >"$work/verify-header"
     cat "$work/header" >>"$work/verify-header"
@@ -537,7 +594,11 @@ sub_report_substore_native_upload() (
     if [ "$status" = 200 ] &&
        jq -er 'select(.status == "success") | .data.content | select(type == "string")' "$work/response" >"$work/actual" 2>/dev/null; then
       # API 可能保留/丢失尾换行；按文本内容比较，避免把等价内容误判为失败。
-      if [ "$(cat "$work/merged")" = "$(cat "$work/actual")" ]; then
+      if jq -en --arg shared "$shared" --rawfile actual "$work/actual" --rawfile expected "$work/merged" '
+        def lines: gsub("\r\n"; "\n") | split("\n") | map(select(length > 0));
+        ($actual | lines) as $a | ($expected | lines) as $e
+        | if $shared == "1" then ($e - $a | length) == 0 else $a == $e end
+      ' >/dev/null; then
         verified=1; break
       fi
     fi
@@ -571,14 +632,23 @@ sub_report_substore_native_upload() (
 
 sub_report_substore_shared() { sub_report_substore_upload "$(substore_shared_name)" 1; }
 sub_report_substore() {
-  sub_report_lock_acquire || return 1
-  local rc=0
+  local rc=0 took_main_lock=0
+  # 全局状态锁始终在订阅锁之前，序列化 rep 恢复与本机上报。
+  if declare -F lock_owned_by_self >/dev/null && ! lock_owned_by_self; then
+    acquire_lock || return 1
+    took_main_lock=1
+  fi
+  if ! sub_report_lock_acquire; then
+    [ "$took_main_lock" = 0 ] || release_lock
+    return 1
+  fi
   if [ "$(substore_api)" = cloudflare ] || [ "$(substore_api)" = native ]; then
     if [ "$(manager_env_or_setting sub_shared '')" = 1 ]; then
       sub_report_substore_native_upload "$(substore_shared_name)" 1 || rc=$?
     else sub_report_substore_native_upload "$(sub_machine)" 0 || rc=$?; fi
   elif [ "$(manager_env_or_setting sub_shared '')" = 1 ]; then sub_report_substore_shared || rc=$?
   else sub_report_substore_upload "$(sub_machine)" 0 || rc=$?; fi
-  sub_report_lock_release
+  sub_report_lock_release || rc=1
+  [ "$took_main_lock" = 0 ] || release_lock || rc=1
   return "$rc"
 }

@@ -4,11 +4,17 @@ set -eEuo pipefail
 umask 077
 
 wipe_records() {
-  local tmp
-  tmp="$(mktemp "${BASE_DIR}/.nodes.XXXXXX")"
-  printf '{}\n' >"${tmp}" && chmod 600 "${tmp}" && mv "${tmp}" "${NODES_FILE}"
-  tmp="$(mktemp "${BASE_DIR}/.secrets.XXXXXX")"
-  printf '{}\n' >"${tmp}" && chmod 600 "${tmp}" && mv "${tmp}" "${SECRETS_FILE}"
+  local nodes_tmp secrets_tmp
+  # 两个空文件都准备成功后才替换；跨文件中断由外层持久事务恢复。
+  lock_owned_by_self || return 1
+  [ -d "${STATE_TRANSACTION_DIR:-${BASE_DIR}/.state-transaction}" ] || {
+    print_err "清空节点必须在状态事务内执行。"; return 1;
+  }
+  nodes_tmp="$(mktemp "${BASE_DIR}/.nodes.XXXXXX")" || return 1
+  secrets_tmp="$(mktemp "${BASE_DIR}/.secrets.XXXXXX")" || return 1
+  printf '{}\n' >"$nodes_tmp" && printf '{}\n' >"$secrets_tmp" &&
+    chmod 600 "$nodes_tmp" "$secrets_tmp" &&
+    mv "$nodes_tmp" "${NODES_FILE}" && mv "$secrets_tmp" "${SECRETS_FILE}" || return 1
   invalidate_port_caches
 }
 
@@ -16,7 +22,8 @@ delete_all_nodes() {
   local tag cert_file key_file
   init_storage
   acquire_lock
-  backup_state >/dev/null
+  state_transaction_begin delete-all
+  state_transaction_phase mutating
   while IFS= read -r tag; do
     [ -n "${tag}" ] || continue
     stop_argo_node "${tag}"
@@ -28,6 +35,7 @@ delete_all_nodes() {
   render_config
   reload_service
   sanitize_permissions
+  state_transaction_commit
   release_lock
   print_ok "已删除全部节点（含证书）并重启服务。"
 }

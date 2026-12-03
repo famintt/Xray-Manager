@@ -60,34 +60,37 @@ tls_sni_auto() {
 
 auto_cert_bundle() {
   local tag="$1" domain="$2"
-  local __mode __cert_path __key_path __cert_b64 __key_b64 __pair
-  __mode="$(env_var "cert")"
-  __mode="${__mode:-self}"
-  if [ "${__mode}" = "custom" ]; then
-    __cert_b64="$(env_var "cert_b64")"
-    __key_b64="$(env_var "key_b64")"
-    if [ -n "$__cert_b64" ] || [ -n "$__key_b64" ]; then
-      if [ -n "$__cert_b64" ] && [ -n "$__key_b64" ] && __pair="$(import_custom_certificate_content "$tag" "$__cert_b64" "$__key_b64")"; then
-        printf 'custom|%s|%s' "${__pair%|*}" "${__pair#*|}"
-        return 0
+  local mode cert_path key_path cert_b64 key_b64 pair
+  mode="$(env_var cert)"; mode="${mode:-self}"
+  case "$mode" in
+  custom)
+    cert_b64="$(env_var cert_b64)"; key_b64="$(env_var key_b64)"
+    if [ -n "$cert_b64" ] || [ -n "$key_b64" ]; then
+      if [ -z "$cert_b64" ] || [ -z "$key_b64" ] ||
+         ! pair="$(import_custom_certificate_content "$tag" "$cert_b64" "$key_b64")"; then
+        print_err "自定义证书内容缺失或解码失败：${tag}；拒绝回退自签。"
+        return 1
       fi
-      print_warn "cert_b64/key_b64 解码失败，节点 ${tag} 回退自签证书。"
-      __pair="$(ensure_tls_material "$tag" "$domain")"
-      printf 'self-signed|%s|%s' "${__pair%|*}" "${__pair#*|}"
-      return 0
+    else
+      cert_path="$(env_var cert_path)"; key_path="$(env_var key_path)"
+      if [ -z "$cert_path" ] || [ -z "$key_path" ] ||
+         ! pair="$(import_custom_certificate_bundle "$tag" "$cert_path" "$key_path")"; then
+        print_err "自定义证书导入失败：${tag}；拒绝回退自签。"
+        return 1
+      fi
     fi
-    __cert_path="$(env_var "cert_path")"
-    __key_path="$(env_var "key_path")"
-    if [ -n "$__cert_path" ] && [ -n "$__key_path" ] && __pair="$(import_custom_certificate_bundle "$tag" "$__cert_path" "$__key_path")"; then
-      printf 'custom|%s|%s' "${__pair%|*}" "${__pair#*|}"
-      return 0
+    if ! validate_certificate_pair "${pair%|*}" "${pair#*|}"; then
+      print_err "自定义证书/私钥无效或不匹配：${tag}；拒绝回退自签。"
+      return 1
     fi
-    print_warn "自定义证书不可用，节点 ${tag} 回退自签证书。"
-  elif [ "${__mode}" != "self" ] && [ "${__mode}" != "self-signed" ]; then
-    print_warn "未知证书模式 cert=${__mode}，节点 ${tag} 使用自签证书。"
-  fi
-  __pair="$(ensure_tls_material "$tag" "$domain")"
-  printf 'self-signed|%s|%s' "${__pair%|*}" "${__pair#*|}"
+    printf 'custom|%s|%s' "${pair%|*}" "${pair#*|}"
+    ;;
+  self|self-signed)
+    pair="$(ensure_tls_material "$tag" "$domain")" || return 1
+    printf 'self-signed|%s|%s' "${pair%|*}" "${pair#*|}"
+    ;;
+  *) print_err "未知证书模式 cert=${mode}，拒绝安装。"; return 1 ;;
+  esac
 }
 
 auto_reality_keys() {
@@ -97,8 +100,8 @@ auto_reality_keys() {
     AUTO_REALITY_PRIVATE="$(printf '%s\n' "$key_output" | sed -n 's/^Private[Kk]ey:[[:space:]]*//p; s/^Private key:[[:space:]]*//p' | head -n1)"
     AUTO_REALITY_PUBLIC="$(printf '%s\n' "$key_output" | sed -n 's/^Public[Kk]ey:[[:space:]]*//p; s/^Password [Pp]ublic[Kk]ey:[[:space:]]*//p; s/^Password (PublicKey):[[:space:]]*//p; s/^Public key:[[:space:]]*//p' | head -n1)"
     [ -n "${AUTO_REALITY_PRIVATE}" ] && [ -n "${AUTO_REALITY_PUBLIC}" ] || return 1
-    set_setting "reality_private" "${AUTO_REALITY_PRIVATE}" || true
-    set_setting "reality_public" "${AUTO_REALITY_PUBLIC}" || true
+    set_setting "reality_private" "${AUTO_REALITY_PRIVATE}" || return 1
+    set_setting "reality_public" "${AUTO_REALITY_PUBLIC}" || return 1
   fi
   if ! AUTO_SHORT_ID="$(resolve_short_ids "$(env_var "short_ids")")"; then
     AUTO_SHORT_ID="$(generate_hex 4)"
@@ -126,8 +129,8 @@ auto_add_reality() {
     --arg ws_path "$path" \
     '{protocol:$protocol,name:$name,port:$port,reality_server:$reality_server,
       public_key:$public_key,short_id:$short_id}
-     + (if $ws_path == "" then {} else {ws_path:$ws_path} end)')"
-  secret_json="$(jq -n --arg uuid "$uuid" --arg private_key "$AUTO_REALITY_PRIVATE" '{uuid:$uuid,private_key:$private_key}')"
+     + (if $ws_path == "" then {} else {ws_path:$ws_path} end)')" || return 1
+  secret_json="$(jq -n --arg uuid "$uuid" --arg private_key "$AUTO_REALITY_PRIVATE" '{uuid:$uuid,private_key:$private_key}')" || return 1
   auto_save_node "$tag" "$node_json" "$secret_json"
 }
 
@@ -152,7 +155,7 @@ auto_add_cdn() {
     print_warn "cdn_port=${cdn_port} 非法，已回退 443。"
     cdn_port=443
   fi
-  cert_bundle="$(auto_cert_bundle "$tag" "$sni")"
+  cert_bundle="$(auto_cert_bundle "$tag" "$sni")" || return 1
   cert_mode="${cert_bundle%%|*}"
   cert_file="${cert_bundle#*|}"
   cert_file="${cert_file%%|*}"
@@ -166,8 +169,8 @@ auto_add_cdn() {
     '{protocol:$protocol,name:$name,port:$port,preferred_domain:$preferred_domain,
       host_domain:$host_domain,ws_path:$ws_path,ws_mode:$ws_mode,cdn_port:$cdn_port,
       cdn_sni:$cdn_sni,certificate_mode:$certificate_mode,
-      certificate_path:$certificate_path,key_path:$key_path}')"
-  secret_json="$(jq -n --arg uuid "$uuid" '{uuid:$uuid}')"
+      certificate_path:$certificate_path,key_path:$key_path}')" || return 1
+  secret_json="$(jq -n --arg uuid "$uuid" '{uuid:$uuid}')" || return 1
   auto_save_node "$tag" "$node_json" "$secret_json"
 }
 
@@ -197,8 +200,8 @@ auto_add_argo() {
     --argjson port "$port" --argjson cdn_port "${ENV_ARGO_CDN_PORT:-443}" --arg preferred_domain "$argo_host" \
     --arg ws_path "$path" --arg argo_mode "$node_argo_mode" --arg endpoint_domain "$node_endpoint_domain" \
     '{protocol:$protocol,name:$name,port:$port,preferred_domain:$preferred_domain,cdn_port:$cdn_port,
-      ws_path:$ws_path,argo_mode:$argo_mode,endpoint_domain:$endpoint_domain}')"
-  secret_json="$(jq -n --arg uuid "$uuid" --arg argo_token "$node_argo_token" '{uuid:$uuid,argo_token:$argo_token}')"
+      ws_path:$ws_path,argo_mode:$argo_mode,endpoint_domain:$endpoint_domain}')" || return 1
+  secret_json="$(jq -n --arg uuid "$uuid" --arg argo_token "$node_argo_token" '{uuid:$uuid,argo_token:$argo_token}')" || return 1
   auto_save_node "$tag" "$node_json" "$secret_json"
 }
 
@@ -210,15 +213,15 @@ auto_add_tuic() {
   aux_singleton_available "tuic-v5" "${tag}" || return 1
   uuid="${ENV_UUID:-$(generate_uuid)}"
   password="${ENV_PASSWD:-$(generate_hex 8)}"
-  cert_bundle="$(auto_cert_bundle "$tag" "${ENV_TU_SNI}")"
+  cert_bundle="$(auto_cert_bundle "$tag" "${ENV_TU_SNI}")" || return 1
   cert_mode="${cert_bundle%%|*}"
   cert_file="${cert_bundle#*|}"
   cert_file="${cert_file%%|*}"
   key_file="${cert_bundle##*|}"
   node_json="$(jq -n     --arg protocol "tuic-v5" --arg name "$(auto_node_name "TUIC")" --argjson port "$port"     --arg tls_server "${ENV_TU_SNI}" --arg certificate_mode "$cert_mode"     --arg certificate_path "$cert_file" --arg key_path "$key_file"     '{protocol:$protocol,name:$name,port:$port,tls_server:$tls_server,
       certificate_mode:$certificate_mode,certificate_path:$certificate_path,
-      key_path:$key_path}')"
-  secret_json="$(jq -n --arg uuid "$uuid" --arg password "$password" '{uuid:$uuid,password:$password}')"
+      key_path:$key_path}')" || return 1
+  secret_json="$(jq -n --arg uuid "$uuid" --arg password "$password" '{uuid:$uuid,password:$password}')" || return 1
   auto_save_node "$tag" "$node_json" "$secret_json"
 }
 
@@ -236,7 +239,7 @@ auto_add_hy2() {
   down_mbps="$(env_var "hy_down")"; down_mbps="${down_mbps:-0}"
   [[ "${up_mbps}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || up_mbps=0
   [[ "${down_mbps}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || down_mbps=0
-  cert_bundle="$(auto_cert_bundle "$tag" "${ENV_HY_SNI}")"
+  cert_bundle="$(auto_cert_bundle "$tag" "${ENV_HY_SNI}")" || return 1
   cert_mode="${cert_bundle%%|*}"
   cert_file="${cert_bundle#*|}"
   cert_file="${cert_file%%|*}"
@@ -248,8 +251,8 @@ auto_add_hy2() {
     --argjson up_mbps "$up_mbps" --argjson down_mbps "$down_mbps" \
     '{protocol:$protocol,name:$name,port:$port,tls_server:$tls_server,
       certificate_mode:$certificate_mode,certificate_path:$certificate_path,
-      key_path:$key_path,up_mbps:$up_mbps,down_mbps:$down_mbps}')"
-  secret_json="$(jq -n --arg password "$password" '{password:$password}')"
+      key_path:$key_path,up_mbps:$up_mbps,down_mbps:$down_mbps}')" || return 1
+  secret_json="$(jq -n --arg password "$password" '{password:$password}')" || return 1
   auto_save_node "$tag" "$node_json" "$secret_json"
 }
 
@@ -279,17 +282,19 @@ auto_install() {
   while IFS= read -r line; do [ -n "${line}" ] && specs+=("${line}"); done <<<"${spec}"
   [ "${#specs[@]}" -gt 0 ] || { print_err "未检测到有效端口变量，放弃安装。"; exit 1; }
 
+  # 核心准备和所有节点写入共用同一排他锁，避免并发安装覆盖二进制。
+  acquire_lock
   ensure_singbox_ready
   ensure_aux_cores_for_env || { print_err "官方 TUIC/Hysteria2 核心安装失败，未更改节点。"; exit 1; }
   [ -n "${_NET_TUNE_APPLIED:-}" ] || apply_network_tune || true
-  acquire_lock
-  backup_dir="$(backup_state)"
+  state_transaction_begin "${action}"
+  backup_dir="${STATE_TRANSACTION_SNAPSHOT}"
+  state_transaction_phase mutating
 
   if [ "${action}" = "rep" ]; then
     while IFS= read -r tag; do [ -n "${tag}" ] || continue; stop_argo_node "${tag}"; done < <(iter_node_tags)
-    stop_service || true
+    stop_service
     wipe_records
-    _AUTO_ROLLBACK_DIR="${backup_dir}"
     print_info "已清空原有节点（备份：${backup_dir}），按环境变量重建。"
   else
     print_info "已备份现有状态：${backup_dir}"
@@ -346,57 +351,44 @@ auto_install() {
     esac
   done
 
-  if [ "${added}" -eq 0 ]; then
-    _AUTO_ROLLBACK_DIR=""
-    if [ "${action}" = "rep" ]; then
-      restore_snapshot "${backup_dir:-}" || restore_latest_backup || true
-      reconcile_state || true
-      render_config || true
-      start_service || true
-      print_err "没有成功写入任何节点（added=0, failed=${failed}），已恢复安装前的节点状态。"
-    else
-      print_err "没有成功写入任何节点（added=0, failed=${failed}），现有节点未受影响。"
-    fi
-    release_lock
+  if [ "${added}" -eq 0 ] || [ "${failed}" -gt 0 ]; then
+    print_err "节点集合未完整写入（added=${added}, failed=${failed}），撤销本次安装。"
+    # 由统一 EXIT 路径恢复；恢复失败不会回退到另一份快照冒充成功。
     exit 1
   fi
-  [ "${action}" = "rep" ] && cleanup_orphan_certs
+  [ "${action}" != rep ] || cleanup_orphan_certs
   render_config
   reload_service
-  _AUTO_ROLLBACK_DIR=""
-  restart_all_argo_nodes || print_warn "部分 Argo 隧道启动失败，稍后可用 xm list 重查域名。"
+  restart_all_argo_nodes || { print_err "Argo 隧道启动失败，撤销本次安装。"; exit 1; }
   cleanup_unused_cloudflared || true
 
-  case "$(env_var "sub")" in 1 | on | yes | true) set_setting "sub_enabled" "1" || true ;; esac
-  # BUG-07：未显式传 sub_mode 时不得把已有 worker 配置覆写成 temp（重装一次
-  # 就丢掉固定订阅域名），仅在显式传入时切换模式。
-  case "$(env_var "sub_mode")" in
-  worker)
-    set_setting "sub_mode" "worker" || true
-    set_setting "sub_domain" "$(env_var "sub_domain")" || true
-    set_setting "sub_token" "$(env_var "sub_token")" || true
-    [ -n "$(env_var "sub_report_token")" ] && set_setting "sub_report_token" "$(env_var "sub_report_token")" || true
-    [ -n "$(env_var "sub_read_token")" ] && set_setting "sub_read_token" "$(env_var "sub_read_token")" || true
-    set_setting "sub_machine" "$(env_var "sub_machine")" || true
+  case "$(env_var sub)" in 1 | on | yes | true) set_setting sub_enabled 1 || exit 1 ;; esac
+  # 显式切换模式才保存配置；URL/凭据保留原值，由使用入口校验，不能先删除控制字符。
+  case "$(env_var sub_mode)" in
+  worker|substore)
+    set_setting sub_mode "$(env_var sub_mode)" || exit 1
+    for _key in sub_domain sub_token sub_machine; do set_setting "$_key" "${!_key:-}" || exit 1; done
+    if [ "$(env_var sub_mode)" = worker ]; then
+      for _key in sub_report_token sub_read_token; do
+        [ -z "${!_key:-}" ] || set_setting "$_key" "${!_key}" || exit 1
+      done
+    else
+      for _key in sub_api sub_shared sub_shared_name sub_collection sub_target; do
+        set_setting "$_key" "${!_key:-}" || exit 1
+      done
+    fi
     ;;
-  substore)
-    set_setting "sub_mode" "substore" || true
-    set_setting "sub_domain" "$(env_var "sub_domain")" || true
-    set_setting "sub_token" "$(env_var "sub_token")" || true
-    set_setting "sub_api" "$(env_var "sub_api")" || true
-    set_setting "sub_machine" "$(env_var "sub_machine")" || true
-    set_setting "sub_shared" "$(env_var "sub_shared")" || true
-    set_setting "sub_shared_name" "$(env_var "sub_shared_name")" || true
-    set_setting "sub_collection" "$(env_var "sub_collection")" || true
-    set_setting "sub_target" "$(env_var "sub_target")" || true
-    ;;
-  temp) set_setting "sub_mode" "temp" || true ;;
+  temp) set_setting sub_mode temp || exit 1 ;;
   "") ;;
-  *) set_setting "sub_mode" "temp" || true ;;
+  *) print_err "无效的订阅模式。"; exit 1 ;;
   esac
-  if sub_enabled; then sub_start || print_warn "订阅链接启动失败，可稍后在菜单/命令行重试。"; fi
+  for _key in sub_shared_cas sub_allow_http sub_http_allowed_hosts; do
+    [ -z "${!_key+x}" ] || set_setting "$_key" "${!_key}" || exit 1
+  done
+  if sub_enabled; then sub_start || { print_err "订阅启动或上报失败，撤销本次安装。"; exit 1; }; fi
 
   sanitize_permissions
+  state_transaction_commit
   release_lock
   echo
   print_ok "一键安装完成：新增 ${added} 个节点，失败 ${failed} 个。"

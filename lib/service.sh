@@ -38,6 +38,7 @@ ensure_data_plane_user() {
 data_plane_plain_path() {
   local path="$1" part="/" item
   [[ "${path}" = /* ]] || return 1
+  case "${path}" in *$'\n'*|*$'\r'*) return 1 ;; esac
   local -a pieces=()
   IFS=/ read -r -a pieces <<<"${path#/}"
   for item in "${pieces[@]}"; do
@@ -47,89 +48,144 @@ data_plane_plain_path() {
   done
 }
 
-data_plane_read_file() {
-  local path="$1"
+# Validate each ancestor before creating anything below it. A root-owned sticky
+# ancestor (e.g. /tmp) is safe for an already root-owned child; the immediate
+# managed parent must never be writable by the data plane.
+data_plane_prepare_parent() {
+  local path="$1" part="/" item owner mode
   data_plane_plain_path "${path}" || return 1
-  [ -f "${path}" ] && [ "$(stat -c %h "${path}")" = 1 ] || return 1
-  chown "0:${DATA_PLANE_GROUP}" "${path}" && chmod 0640 "${path}"
+  local -a pieces=()
+  IFS=/ read -r -a pieces <<<"${path#/}"
+  for item in "${pieces[@]}"; do
+    part="${part%/}/${item}"
+    if [ ! -e "${part}" ]; then
+      mkdir -m 0750 -- "${part}" && chown "0:${DATA_PLANE_GROUP}" "${part}" || return 1
+    fi
+    [ -d "${part}" ] && [ ! -L "${part}" ] || return 1
+    owner="$(stat -c %u "${part}")" && mode="$(stat -c %a "${part}")" || return 1
+    if [ "${owner}" != 0 ] || { (( (8#${mode} & 0022) != 0 )) &&
+       { [ "${part}" = "${path}" ] || (( (8#${mode} & 01000) == 0 )); }; }; then
+      print_err "拒绝非受信数据面父目录：${part}"
+      return 1
+    fi
+  done
 }
 
+# Parent ownership is already trusted. Transfer the directory itself first,
+# without following links; only after revoking the legacy owner's directory
+# write permission may we inspect children. Never recursively chown old files:
+# a legacy sidecar may have planted links or kept writable file descriptors.
 data_plane_read_dir() {
+  local path="$1" owner
+  [ ! -L "${path}" ] || { print_err "拒绝符号链接目录：${path}"; return 1; }
+  if [ -e "${path}" ]; then
+    [ -d "${path}" ] || return 1
+    owner="$(stat -c %u "${path}")" || return 1
+    [ "${owner}" = 0 ] || [ "${owner}" = "${DATA_PLANE_UID}" ] || return 1
+  else
+    mkdir -m 0750 -- "${path}" || return 1
+  fi
+  chown -h "0:${DATA_PLANE_GROUP}" "${path}" && chmod 0750 "${path}"
+}
+
+data_plane_regular_file() {
   local path="$1"
-  data_plane_plain_path "${path}" && [ -d "${path}" ] || return 1
-  chown "0:${DATA_PLANE_GROUP}" "${path}" && chmod 0750 "${path}"
+  data_plane_plain_path "${path}" || return 1
+  [ -f "${path}" ] && [ "$(stat -c %h "${path}")" = 1 ] || {
+    print_err "拒绝非普通文件或硬链接：${path}"; return 1;
+  }
+}
+
+data_plane_source_file() {
+  local path="$1" mode
+  data_plane_regular_file "${path}" || return 1
+  data_plane_prepare_parent "$(dirname "${path}")" || return 1
+  [ "$(stat -c %u "${path}")" = 0 ] || return 1
+  mode="$(stat -c %a "${path}")" || return 1
+  (( (8#${mode} & 0022) == 0 ))
 }
 
 prepare_data_plane_permissions() {
-  # 先确保数据面用户/组存在：后续 chown 以该组为属组，组不存在时 chown 会直接
-  # 失败（Alpine 实测报 invalid group），sidecar 启动随之整体失败。
   ensure_data_plane_user || { print_err "无法准备数据面用户 ${DATA_PLANE_USER}:${DATA_PLANE_GROUP}"; return 1; }
-  # 数据面目录刻意放在 /var/lib 而不是 BASE_DIR 下：不少系统的 /usr/local/etc
-  # 是 0700 root:root，降权进程连穿过去都不行（实测 sidecar 报 permission denied）。
-  # 这里只保证"暂存目录"归数据面用户所有，配置/证书用 stage 函数复制进来。
+  local data_plane_root mode gid
   data_plane_plain_path "${DATA_PLANE_DIR}" || return 1
-  # 父目录默认是 mkdir 继承 umask 出来的 0700 root:root，降权进程连穿过都不行
-  # （实测 open .../hysteria.yaml: permission denied）。父目录给属组遍历权即可，
-  # 真正的数据目录仍然 0700 且归数据面用户。
-  local data_plane_root
   data_plane_root="$(dirname "${DATA_PLANE_DIR}")"
-  mkdir -p "${data_plane_root}" || return 1
-  chown "root:${DATA_PLANE_GROUP}" "${data_plane_root}" || return 1
-  chmod 0750 "${data_plane_root}" || return 1
-  mkdir -p "${DATA_PLANE_DIR}/certs" || return 1
-  chown "${DATA_PLANE_USER}:${DATA_PLANE_GROUP}" "${DATA_PLANE_DIR}" "${DATA_PLANE_DIR}/certs" || return 1
-  chmod 0700 "${DATA_PLANE_DIR}" || return 1
-  chmod 0700 "${DATA_PLANE_DIR}/certs" || return 1
+  [ "${data_plane_root}" != / ] || return 1
+  data_plane_prepare_parent "${data_plane_root}" || return 1
+  mode="$(stat -c %a "${data_plane_root}")" && gid="$(stat -c %g "${data_plane_root}")" || return 1
+  # Preserve public system ancestors (e.g. /var/lib). Dedicated private parents
+  # need group traversal; do not rewrite correct metadata in a strict sandbox.
+  if (( (8#${mode} & 0001) == 0 )) &&
+     { [ "${gid}" != "${DATA_PLANE_GID}" ] || (( (8#${mode} & 0010) == 0 )); }; then
+    chown "0:${DATA_PLANE_GROUP}" "${data_plane_root}" && chmod 0750 "${data_plane_root}" || return 1
+  fi
+  data_plane_read_dir "${DATA_PLANE_DIR}" || return 1
+  data_plane_read_dir "${DATA_PLANE_DIR}/certs"
 }
 
-# 把 root 侧配置与它引用的证书复制到数据面目录，并改写配置里的路径。
-# 只复制本实例自己生成的文件（路径必须在 BASE_DIR 下），避免任意读。
-stage_data_plane_config() {
-  local src="$1" dst="$2" format="$3"
-  local cert key stage_cert stage_key
-  data_plane_plain_path "${src}" || return 1
-  [ -f "${src}" ] || return 1
+# Both destinations and temporary files are in root-owned directories. A
+# hostile legacy file is replaced, never opened for writing or chmod/chowned.
+data_plane_destination() {
+  local path="$1"
+  data_plane_plain_path "${path}" || return 1
+  if [ -e "${path}" ]; then data_plane_regular_file "${path}" || return 1; fi
+}
+
+data_plane_commit_file() {
+  local tmp="$1" dst="$2"
+  data_plane_destination "${dst}" || return 1
+  data_plane_regular_file "${tmp}" || return 1
+  chown "0:${DATA_PLANE_GROUP}" "${tmp}" && chmod 0640 "${tmp}" &&
+    mv -fT -- "${tmp}" "${dst}"
+}
+
+stage_data_plane_config() (
+  local src="$1" dst="$2" format="$3" cert key stage_cert stage_key pair path tmp=""
+  # The subshell owns only its fresh temporary inode; caller traps stay intact.
+  trap '[ -z "${tmp}" ] || rm -f -- "${tmp}"' EXIT
+  case "${src}" in "${BASE_DIR}"/*) ;; *) return 1 ;; esac
+  data_plane_source_file "${src}" || return 1
   prepare_data_plane_permissions || return 1
-  # Hysteria 的 .yaml 实际由 jq 生成（JSON 是合法 YAML），所以两种格式都用
-  # jq 取路径；早前用 awk 匹配 `cert:` 行在 JSON 输出上取不到值。
+  [ "$(dirname "${dst}")" = "${DATA_PLANE_DIR}" ] || return 1
+  data_plane_destination "${dst}" || return 1
   case "${format}" in
   json)
-    cert="$(jq -r '.certificate // ""' "${src}")" || return 1
-    key="$(jq -r '.private_key // ""' "${src}")" || return 1
-    ;;
+    cert="$(jq -er '.certificate | strings | select(length > 0)' "${src}")" || return 1
+    key="$(jq -er '.private_key | strings | select(length > 0)' "${src}")" || return 1 ;;
   yaml)
-    cert="$(jq -r '.tls.cert // ""' "${src}")" || return 1
-    key="$(jq -r '.tls.key // ""' "${src}")" || return 1
-    ;;
+    cert="$(jq -er '.tls.cert | strings | select(length > 0)' "${src}")" || return 1
+    key="$(jq -er '.tls.key | strings | select(length > 0)' "${src}")" || return 1 ;;
   *) print_err "未知配置格式：${format}"; return 1 ;;
   esac
   for pair in "cert:${cert}" "key:${key}"; do
-    local kind="${pair%%:*}" path="${pair#*:}"
-    [ -n "${path}" ] || { print_err "配置缺少 ${kind} 路径：${src}"; return 1; }
+    path="${pair#*:}"
     case "${path}" in "${CERT_DIR}"/*) ;; *) print_err "拒绝暂存外部路径：${path}"; return 1 ;; esac
-    [ -f "${path}" ] || { print_err "证书文件不存在：${path}"; return 1; }
+    data_plane_source_file "${path}" || return 1
   done
   stage_cert="${DATA_PLANE_DIR}/certs/$(basename "${cert}")"
   stage_key="${DATA_PLANE_DIR}/certs/$(basename "${key}")"
-  install -m 0600 -o "${DATA_PLANE_USER}" -g "${DATA_PLANE_GROUP}" "${cert}" "${stage_cert}" || return 1
-  install -m 0600 -o "${DATA_PLANE_USER}" -g "${DATA_PLANE_GROUP}" "${key}" "${stage_key}" || return 1
+  [ "${stage_cert}" != "${stage_key}" ] || return 1
+  # Validate the complete set before replacing the first file.
+  data_plane_destination "${stage_cert}" && data_plane_destination "${stage_key}" || return 1
+  for pair in "${cert}" "${key}"; do
+    path="${DATA_PLANE_DIR}/certs/$(basename "${pair}")"
+    tmp="$(mktemp "${DATA_PLANE_DIR}/certs/.stage.XXXXXX")" || return 1
+    cat -- "${pair}" >"${tmp}" && data_plane_commit_file "${tmp}" "${path}" || return 1
+    tmp=""
+  done
+  tmp="$(mktemp "${DATA_PLANE_DIR}/.stage.XXXXXX")" || return 1
   case "${format}" in
-  json)
-    jq --arg c "${stage_cert}" --arg k "${stage_key}" '.certificate=$c | .private_key=$k' "${src}" >"${dst}.tmp" || return 1
-    ;;
-  yaml)
-    jq --arg c "${stage_cert}" --arg k "${stage_key}" '.tls.cert=$c | .tls.key=$k' "${src}" >"${dst}.tmp" || return 1
-    ;;
+  json) jq --arg c "${stage_cert}" --arg k "${stage_key}" '.certificate=$c | .private_key=$k' "${src}" >"${tmp}" || return 1 ;;
+  yaml) jq --arg c "${stage_cert}" --arg k "${stage_key}" '.tls.cert=$c | .tls.key=$k' "${src}" >"${tmp}" || return 1 ;;
   esac
-  mv -f "${dst}.tmp" "${dst}" || return 1
-  chown "${DATA_PLANE_USER}:${DATA_PLANE_GROUP}" "${dst}" && chmod 0600 "${dst}"
-}
+  data_plane_commit_file "${tmp}" "${dst}"
+)
 
-# util-linux 的 setpriv 才有 --reuid；BusyBox 版 setpriv 只有 --nnp/--inh-caps，
-# 在 Alpine 上直接传 --reuid 会报 "unrecognized option"（实测 uk-oracle-nat）。
+# util-linux setpriv; BusyBox setpriv has no --reuid. Probe all flags we use.
 data_plane_setpriv_supported() {
   command_exists setpriv || return 1
-  setpriv --reuid=0 --regid=0 --clear-groups true >/dev/null 2>&1
+  setpriv --reuid=0 --regid=0 --clear-groups --bounding-set=-all \
+    --inh-caps=-all --ambient-caps=-all --no-new-privs -- true >/dev/null 2>&1
 }
 
 # Call in a child/subshell: exec preserves the PID stored by its root parent.
@@ -137,14 +193,15 @@ run_data_plane() {
   ensure_data_plane_user || return 1
   if declare -F close_inherited_lock_fd >/dev/null; then close_inherited_lock_fd; fi
   if data_plane_setpriv_supported; then
+    local caps=-all
+    [ "${XM_BIND_LOW_PORT:-0}" != 1 ] || caps=-all,+net_bind_service
     exec setpriv --reuid="${DATA_PLANE_UID}" --regid="${DATA_PLANE_GID}" --clear-groups \
-      --bounding-set=-all,+net_bind_service --inh-caps=-all,+net_bind_service \
-      --ambient-caps=-all,+net_bind_service --no-new-privs -- "$@"
+      --bounding-set="${caps}" --inh-caps="${caps}" --ambient-caps="${caps}" --no-new-privs -- "$@"
   fi
   if [ "${XM_BIND_LOW_PORT:-0}" != "1" ]; then
-    # 没有 util-linux setpriv 时用 su 降权（BusyBox su 支持 -s/-c，实测可用）。
-    local quoted
-    quoted="$(printf '%q ' "$@")"
+    # POSIX sh quoting is shared by BusyBox su; bash %q can emit unsupported $'…'.
+    local quoted="" arg
+    for arg in "$@"; do quoted+=" '${arg//\'/\'\\\'\'}'"; done
     if command_exists su; then
       exec su -s /bin/sh -c "exec ${quoted}" "${DATA_PLANE_USER}"
     fi
@@ -152,7 +209,7 @@ run_data_plane() {
       exec runuser -u "${DATA_PLANE_USER}" -- "$@"
     fi
   else
-    print_warn "本机 setpriv 不支持 --reuid，无法为低端口保留 NET_BIND_SERVICE，改由 root 绑定低端口。"
+    print_warn "本机 setpriv 无法降权并保留 NET_BIND_SERVICE；为兼容低端口，以 root 运行（高端口可避免此例外）。"
     exec "$@"
   fi
   print_err "缺少可用的降权工具（setpriv/su/runuser），无法以 ${DATA_PLANE_USER} 运行数据面。"
@@ -327,7 +384,28 @@ systemd_timer_active() {
   return 0
 }
 
+systemd_quote_value() {
+  local value="$1"
+  case "${value}" in *$'\n'*|*$'\r'*) return 1 ;; esac
+  value="${value//\\/\\\\}"; value="${value//\"/\\\"}"; value="${value//%/%%}"
+  printf '"%s"' "${value}"
+}
+
 create_systemd_units() {
+  # Active sidecar paths must exist before systemd builds its mount namespace.
+  # Xray-only installs keep sidecar accounts and storage lazy.
+  if [ -f "${TUIC_CONFIG_FILE}" ] || [ -f "${HYSTERIA_CONFIG_FILE}" ]; then
+    prepare_data_plane_permissions || return 1
+  fi
+  local watchdog_paths="" watchdog_environment="" value
+  for value in "${BASE_DIR}" "${LIB_DIR}" "-${DATA_PLANE_DIR}"; do
+    watchdog_paths+="$(systemd_quote_value "${value}") " || return 1
+  done
+  for value in "BASE_DIR=${BASE_DIR}" "LIB_DIR=${LIB_DIR}" "DATA_PLANE_DIR=${DATA_PLANE_DIR}" \
+    "RUNTIME_DIR=${RUNTIME_DIR}" "LOG_DIR=${LOG_DIR}" "CONFIG_FILE=${CONFIG_FILE}" \
+    "XM_DATA_PLANE_USER=${DATA_PLANE_USER}" "XM_DATA_PLANE_GROUP=${DATA_PLANE_GROUP}"; do
+    watchdog_environment+="$(systemd_quote_value "${value}") " || return 1
+  done
   local mem_line=""
   local mem_limit gogc_line memory_high_line memory_max_line nofile_line
   local mem_high mem_max
@@ -418,6 +496,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=${WATCHDOG_TARGET}
+Environment=${watchdog_environment}
 KillMode=process
 UMask=0077
 NoNewPrivileges=yes
@@ -429,7 +508,9 @@ ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectProc=invisible
 ProcSubset=pid
-ReadWritePaths=${BASE_DIR} ${LIB_DIR}
+# Config/certificate staging needs this application data directory; keep the
+# rest of /var/lib read-only. Source modules and control state stay explicit.
+ReadWritePaths=${watchdog_paths}
 EOF
 
   cat >"${SYSTEMD_WATCHDOG_TIMER_FILE}" <<EOF
@@ -446,9 +527,9 @@ Unit=${WATCHDOG_SERVICE_NAME}.service
 WantedBy=timers.target
 EOF
 
-  systemctl daemon-reload
-  systemctl enable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
-  systemctl enable --now "${WATCHDOG_TIMER_NAME}" >/dev/null 2>&1 || true
+  systemctl daemon-reload || return 1
+  systemctl enable --now "${SERVICE_NAME}" >/dev/null 2>&1 || return 1
+  systemctl enable --now "${WATCHDOG_TIMER_NAME}" >/dev/null 2>&1 || return 1
 }
 
 create_openrc_units() {
@@ -486,8 +567,8 @@ start_pre() {
 }
 EOF
 
-  chmod 0755 "${OPENRC_SERVICE_FILE}"
-  rc-update add "${SERVICE_NAME}" default >/dev/null 2>&1 || true
+  chmod 0755 "${OPENRC_SERVICE_FILE}" || return 1
+  rc-update add "${SERVICE_NAME}" default >/dev/null 2>&1 || return 1
 
   if command_exists rc-service && [ -x /etc/init.d/crond ]; then
     rc-update add crond default >/dev/null 2>&1 || true
@@ -537,20 +618,21 @@ service_state() {
 }
 
 stop_service() {
-  local log_file="${BASE_DIR}/logs/xray.log" reason_file="${BASE_DIR}/logs/stop_reason.log"
-  stop_aux_services || true
+  local log_file="${BASE_DIR}/logs/xray.log" reason_file="${BASE_DIR}/logs/stop_reason.log" status=0
+  stop_aux_services || status=1
   if [ -s "${log_file}" ]; then
     tail -n 50 "${log_file}" >"${reason_file}" 2>/dev/null || true
     chmod 600 "${reason_file}" 2>/dev/null || true
   fi
   if systemd_available; then
-    systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || status=1
   elif openrc_available; then
-    rc-service "${SERVICE_NAME}" stop >/dev/null 2>&1 || true
-    kill_pid_file "${PID_FILE}" "${XRAY_BIN}"
+    rc-service "${SERVICE_NAME}" stop >/dev/null 2>&1 || status=1
+    kill_pid_file "${PID_FILE}" "${XRAY_BIN}" || status=1
   else
-    kill_pid_file "${PID_FILE}" "${XRAY_BIN}"
+    kill_pid_file "${PID_FILE}" "${XRAY_BIN}" || status=1
   fi
+  return "$status"
 }
 
 ensure_low_memory_guard() {
@@ -597,8 +679,8 @@ reload_service() {
   else
     print_info "服务未运行，直接启动。"
   fi
-  stop_service
-  start_service
+  stop_service || return 1
+  start_service || return 1
   # A07/XR-06：就绪自检失败说明新配置的端口没起来（被占用/绑定失败），
   # 旧实现吞掉结果继续返回 0，调用方会当成部署成功并上报订阅。
   if [ "${XM_TEST_MODE:-0}" != "1" ]; then
@@ -663,21 +745,21 @@ verify_data_plane_ready() {
 start_service() {
   [ -x "${XRAY_BIN}" ] || fatal "尚未安装 xray。"
   rotate_log_file "${BASE_DIR}/logs/xray.log" || true
-  "${XRAY_BIN}" run -test -c "${CONFIG_FILE}" >/dev/null
+  "${XRAY_BIN}" run -test -c "${CONFIG_FILE}" >/dev/null || return 1
   warn_if_bindv6only
 
   local mem_limit
   mem_limit="$(go_mem_limit_value)"
 
   if systemd_available; then
-    systemctl daemon-reload
-    systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || systemctl start "${SERVICE_NAME}" >/dev/null 2>&1
-    systemctl enable --now "${WATCHDOG_TIMER_NAME}" >/dev/null 2>&1 || true
+    systemctl daemon-reload || return 1
+    systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || systemctl start "${SERVICE_NAME}" >/dev/null 2>&1 || return 1
+    systemctl enable --now "${WATCHDOG_TIMER_NAME}" >/dev/null 2>&1 || return 1
   elif openrc_available; then
-    stop_service
-    rc-service "${SERVICE_NAME}" restart >/dev/null 2>&1 || rc-service "${SERVICE_NAME}" start >/dev/null 2>&1
+    stop_service || return 1
+    rc-service "${SERVICE_NAME}" restart >/dev/null 2>&1 || rc-service "${SERVICE_NAME}" start >/dev/null 2>&1 || return 1
   else
-    stop_service
+    stop_service || return 1
     local env_prefix=()
     if [ -n "${mem_limit}" ]; then
       env_prefix+=(GOMEMLIMIT="${mem_limit}")
@@ -691,10 +773,11 @@ start_service() {
     else
       nohup "${XRAY_BIN}" run -c "${CONFIG_FILE}" >>"${BASE_DIR}/logs/xray.log" 2>&1 </dev/null &
     fi
-    write_pid_file "${PID_FILE}" "$!"
+    write_pid_file "${PID_FILE}" "$!" || return 1
   fi
 
   start_aux_services || { print_err "官方 sidecar 核心启动失败。"; return 1; }
+  if [ "${XM_TEST_MODE:-0}" != 1 ]; then verify_data_plane_ready || return 1; fi
   print_ok "服务状态：$(service_state)"
 }
 

@@ -26,8 +26,8 @@ go_gc_requested() {
 
 net_tune_requested() {
   case "$(manager_env_or_setting "net_tune")" in
-  0 | off | no) return 1 ;;
-  *) return 0 ;;
+  1 | on | yes | true) return 0 ;;
+  *) return 1 ;;
   esac
 }
 
@@ -120,203 +120,169 @@ net_tune_mtu() {
   fi
 }
 
-ensure_bbr_module() {
-  local available=""
-  available="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
-  if ! printf '%s' "${available}" | grep -qw bbr; then
-    if command_exists modprobe; then
-      modprobe tcp_bbr 2>/dev/null || true
-    fi
-  fi
-  if command_exists modprobe; then
-    modprobe sch_fq 2>/dev/null || true
-  fi
-  if [ -d /etc/modules-load.d ]; then
-    printf 'tcp_bbr\n' >"/etc/modules-load.d/tcp_bbr.conf" 2>/dev/null || true
-    printf 'sch_fq\n' >"/etc/modules-load.d/sch_fq.conf" 2>/dev/null || true
-  fi
-}
-
-write_net_tune_sysctl_file() {
-  local tmp
-  tmp="$(mktemp "${NET_TUNE_SYSCTL_FILE}.XXXXXX" 2>/dev/null)" || tmp="$(mktemp 2>/dev/null)" || return 1
-  {
-    echo "# xray-manager net_tune：统一标准（内存档位 + tcp_mem + 连接参数），开机自动加载"
-    echo "net.ipv4.tcp_congestion_control=bbr"
-    # 容器/精简内核可能根本没有 default_qdisc 节点，写进去会在 sysctl -p 时报错
-    [ -e /proc/sys/net/core/default_qdisc ] && echo "net.core.default_qdisc=fq"
-    # 补上 core 上限，否则 tcp_rmem/tcp_wmem 的上限会被内核钳住
-    echo "net.core.wmem_max=${NET_TUNE_TCP_WMEM_MAX}"
-    echo "net.core.rmem_max=${NET_TUNE_TCP_RMEM_MAX}"
-    echo "net.core.wmem_default=${NET_TUNE_SOCKET_DEFAULT_BYTES}"
-    echo "net.core.rmem_default=${NET_TUNE_SOCKET_DEFAULT_BYTES}"
-    echo "net.ipv4.tcp_wmem=4096 ${NET_TUNE_SOCKET_DEFAULT_BYTES} ${NET_TUNE_TCP_WMEM_MAX}"
-    echo "net.ipv4.tcp_rmem=4096 ${NET_TUNE_SOCKET_DEFAULT_BYTES} ${NET_TUNE_TCP_RMEM_MAX}"
-    echo "net.ipv4.tcp_mem=${NET_TUNE_TCP_MEM}"
-    echo "net.ipv4.tcp_limit_output_bytes=${NET_TUNE_TCP_LIMIT_OUTPUT_BYTES}"
-    echo "net.core.netdev_max_backlog=8192"
-    echo "net.core.somaxconn=4096"
-    echo "net.ipv4.tcp_max_syn_backlog=8192"
-    echo "net.ipv4.tcp_fastopen=3"
-    echo "net.ipv4.tcp_mtu_probing=1"
-    echo "net.ipv4.tcp_tw_reuse=1"
-    echo "net.ipv4.ip_local_port_range=10000 65535"
-    echo "net.ipv4.tcp_slow_start_after_idle=0"
-  } >"${tmp}" 2>/dev/null || {
-    rm -f "${tmp}"
-    return 1
-  }
-  chmod 0644 "${tmp}" 2>/dev/null || true
-  if ! mv -f "${tmp}" "${NET_TUNE_SYSCTL_FILE}"; then
-    rm -f "${tmp}"
-    return 1
-  fi
-  # 清掉旧版额外调优文件，避免 98- 与 99- 两套参数互相覆盖
-  rm -f /etc/sysctl.d/98-xray-manager-net-tune-extra.conf 2>/dev/null || true
-  return 0
-}
-
-apply_sysctls() {
-  local ok=true err=""
-  local -a keys=(
-    net.core.wmem_max "${NET_TUNE_TCP_WMEM_MAX}"
-    net.core.rmem_max "${NET_TUNE_TCP_RMEM_MAX}"
-    net.core.wmem_default "${NET_TUNE_SOCKET_DEFAULT_BYTES}"
-    net.core.rmem_default "${NET_TUNE_SOCKET_DEFAULT_BYTES}"
-    net.ipv4.tcp_congestion_control bbr
-    net.ipv4.tcp_wmem "4096 ${NET_TUNE_SOCKET_DEFAULT_BYTES} ${NET_TUNE_TCP_WMEM_MAX}"
-    net.ipv4.tcp_rmem "4096 ${NET_TUNE_SOCKET_DEFAULT_BYTES} ${NET_TUNE_TCP_RMEM_MAX}"
-    net.ipv4.tcp_mem "${NET_TUNE_TCP_MEM}"
-    net.ipv4.tcp_limit_output_bytes "${NET_TUNE_TCP_LIMIT_OUTPUT_BYTES}"
-    net.core.netdev_max_backlog 8192
-    net.core.somaxconn 4096
-    net.ipv4.tcp_max_syn_backlog 8192
-    net.ipv4.tcp_fastopen 3
-    net.ipv4.tcp_mtu_probing 1
-    net.ipv4.tcp_tw_reuse 1
-    net.ipv4.ip_local_port_range "10000 65535"
-    net.ipv4.tcp_slow_start_after_idle 0
-  )
-  # default_qdisc 只在节点存在时才是有效键（Docker/LXC 常见缺失）
-  if [ -e /proc/sys/net/core/default_qdisc ]; then
-    keys+=(net.core.default_qdisc fq)
-  fi
-
-  local i k v
-  for ((i = 0; i < ${#keys[@]}; i += 2)); do
-    k="${keys[i]}"
-    v="${keys[i + 1]}"
-    if ! sysctl -w "${k}=${v}" >/dev/null 2>&1; then
-      # 键不存在（精简内核）无害；键存在但写入被拒才记录失败
-      if [ -n "$(sysctl -n "${k}" 2>/dev/null)" ]; then
-        ok=false
-        err="${err}${k} "
-      fi
-    fi
+# Runtime values are journaled before mutation. No shared boot configuration is overwritten.
+net_tune_state_dir() { printf '%s' "${NET_TUNE_STATE_DIR:-$BASE_DIR/network-tune}"; }
+net_tune_state_file() { printf '%s/state.json' "$(net_tune_state_dir)"; }
+net_tune_state_prepare() {
+  local dir path owner mode
+  dir="$(net_tune_state_dir)"; path="$dir"
+  while [ "$path" != / ]; do
+    [ ! -L "$path" ] || return 1
+    path="$(dirname "$path")"
   done
-
-  if [ "$(id -u 2>/dev/null || echo 1)" = "0" ] && [ -d /etc/sysctl.d ]; then
-    write_net_tune_sysctl_file || print_warn "写入 ${NET_TUNE_SYSCTL_FILE} 失败（重启后参数可能不保留）。"
-  fi
-
-  if [ "${ok}" = "true" ]; then
-    print_ok "已应用统一网络调优：BBR + fq + TCP 缓冲 ${NET_TUNE_BUFFER_MB}MB（rmem_max=${NET_TUNE_TCP_RMEM_MAX} wmem_max=${NET_TUNE_TCP_WMEM_MAX} tcp_mem=${NET_TUNE_TCP_MEM}）。"
+  mkdir -p "$dir" && chmod 0700 "$dir" || return 1
+  path="$(net_tune_state_file)"
+  [ ! -L "$path" ] || return 1
+  if [ -e "$path" ]; then
+    [ -f "$path" ] && [ "$(stat -c %h "$path")" = 1 ] || return 1
+    owner="$(stat -c %u "$path")"; mode="$(stat -c %a "$path")"
+    [ "$owner" = "$(id -u)" ] && [ "$((8#$mode & 0077))" = 0 ] || return 1
+    jq -e '.format == 1 and (.items|type == "object")' "$path" >/dev/null || return 1
   else
-    print_warn "部分 sysctl 写入失败：${err}（容器/精简内核可能限制网络参数，其余项已生效）。"
-  fi
-}
-
-# 参考 jyucoeng bbr.sh：把根 qdisc 换成带 quantum 的 fq，显著提升单流吞吐。
-# 容器 veth 的 noqueue 无法替换，直接跳过（不影响 BBR/sysctl）。
-apply_fq_qdisc() {
-  local iface qdisc
-  iface="$(net_tune_default_iface)" || {
-    print_warn "无法检测默认网卡，跳过 fq qdisc 设置。"
-    return 0
-  }
-  if ! command_exists tc; then
-    print_warn "缺少 tc 命令，跳过 fq qdisc 设置（可安装 iproute2）。"
-    return 0
-  fi
-  qdisc="$(tc qdisc show dev "${iface}" 2>/dev/null || true)"
-  case "${qdisc}" in
-  *noqueue*)
-    print_info "网卡 ${iface} 使用 noqueue（容器虚拟网卡），跳过 fq qdisc；sysctl 优化不受影响。"
-    return 0
-    ;;
-  *"qdisc fq "*)
-    if [[ "${qdisc}" == *"quantum ${NET_TUNE_FQ_QUANTUM}"* ]] &&
-      [[ "${qdisc}" == *"initial_quantum ${NET_TUNE_FQ_INITIAL_QUANTUM}"* ]]; then
-      print_ok "fq qdisc 已生效：${iface} quantum=${NET_TUNE_FQ_QUANTUM} initial_quantum=${NET_TUNE_FQ_INITIAL_QUANTUM}。"
-      return 0
+    local tmp observed=''
+    tmp="$(mktemp "$dir/.state.XXXXXX")" || return 1
+    if command_exists tc; then
+      local iface
+      iface="$(net_tune_default_iface 2>/dev/null || true)"
+      [ -z "$iface" ] || observed="$(tc qdisc show dev "$iface" 2>/dev/null || true)"
     fi
-    ;;
+    jq -n --arg qdisc "$observed" '{format:1,observed_qdisc:$qdisc,items:{}}' >"$tmp" &&
+      chmod 0600 "$tmp" && mv "$tmp" "$path" || { rm -f "$tmp"; return 1; }
+  fi
+}
+net_tune_current() {
+  case "$1" in
+    sysctl) sysctl -n "$2" 2>/dev/null | awk '{$1=$1;print}' ;;
+    mtu) ip -o link show dev "$2" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="mtu") {print $(i+1);exit}}' ;;
+    *) return 1 ;;
   esac
-
-  if tc qdisc replace dev "${iface}" root fq quantum "${NET_TUNE_FQ_QUANTUM}" \
-    initial_quantum "${NET_TUNE_FQ_INITIAL_QUANTUM}" >/dev/null 2>&1; then
-    print_ok "已在 ${iface} 应用 fq qdisc：quantum=${NET_TUNE_FQ_QUANTUM} initial_quantum=${NET_TUNE_FQ_INITIAL_QUANTUM}。"
-  else
-    print_warn "在 ${iface} 应用 fq qdisc 失败（内核可能缺少 sch_fq），BBR/sysctl 已独立生效。"
-  fi
 }
-
-apply_net_tune_mtu() {
-  local mtu iface current
-  mtu="$(net_tune_mtu)"
-  [ -n "${mtu}" ] || return 0
-  iface="$(net_tune_default_iface)" || return 0
-  command_exists ip || return 0
-  current="$(ip link show dev "${iface}" 2>/dev/null | grep -o 'mtu [0-9]*' | head -n 1 | awk '{print $2}' || true)"
-  [ -n "${current}" ] || return 0
-  [ "${current}" = "${mtu}" ] && return 0
-  if ip link set dev "${iface}" mtu "${mtu}" >/dev/null 2>&1; then
-    print_ok "网卡 ${iface} MTU：${current} → ${mtu}（显式 net_tune_mtu 配置）。"
-  else
-    print_warn "设置 ${iface} MTU=${mtu} 失败（当前 ${current}），已跳过。"
-  fi
+net_tune_write() {
+  case "$1" in
+    sysctl) sysctl -w "$2=$3" >/dev/null 2>&1 ;;
+    mtu) ip link set dev "$2" mtu "$3" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
 }
-
+net_tune_record() {
+  local kind="$1" key="$2" before="$3" after="$4" tmp state
+  state="$(net_tune_state_file)"
+  tmp="$(mktemp "$(net_tune_state_dir)/.state.XXXXXX")" || return 1
+  jq --arg id "$kind:$key" --arg kind "$kind" --arg key "$key" --arg before "$before" --arg after "$after" \
+    '.items[$id]={kind:$kind,key:$key,before:$before,after:$after}' "$state" >"$tmp" &&
+    chmod 0600 "$tmp" && mv "$tmp" "$state" || { rm -f "$tmp"; return 1; }
+}
+net_tune_change() {
+  local kind="$1" key="$2" desired="$3" current entry before after
+  current="$(net_tune_current "$kind" "$key")" || return 0 # unsupported kernel key
+  [ -n "$current" ] || return 0
+  entry="$(jq -c --arg id "$kind:$key" '.items[$id] // empty' "$(net_tune_state_file)")" || return 1
+  if [ -n "$entry" ]; then
+    before="$(jq -r .before <<<"$entry")"; after="$(jq -r .after <<<"$entry")"
+    if [ "$after" != "$desired" ] || { [ "$current" != "$before" ] && [ "$current" != "$after" ]; }; then
+      print_warn "调优所有权冲突，保留当前值：$kind $key；请先检查并恢复原记录。"
+      return 1
+    fi
+  else
+    [ "$current" != "$desired" ] || return 0
+    net_tune_record "$kind" "$key" "$current" "$desired" || return 1
+  fi
+  [ "$current" != "$desired" ] || return 0
+  net_tune_write "$kind" "$key" "$desired" || return 1
+  [ "$(net_tune_current "$kind" "$key")" = "$desired" ]
+}
+net_tune_plan_entries() {
+  net_tune_values || return 1
+  local key value iface mtu
+  local -a entries=(
+    net.core.wmem_max "$NET_TUNE_TCP_WMEM_MAX" net.core.rmem_max "$NET_TUNE_TCP_RMEM_MAX"
+    net.core.wmem_default "$NET_TUNE_SOCKET_DEFAULT_BYTES" net.core.rmem_default "$NET_TUNE_SOCKET_DEFAULT_BYTES"
+    net.ipv4.tcp_wmem "4096 $NET_TUNE_SOCKET_DEFAULT_BYTES $NET_TUNE_TCP_WMEM_MAX"
+    net.ipv4.tcp_rmem "4096 $NET_TUNE_SOCKET_DEFAULT_BYTES $NET_TUNE_TCP_RMEM_MAX"
+    net.ipv4.tcp_mem "$NET_TUNE_TCP_MEM" net.ipv4.tcp_limit_output_bytes "$NET_TUNE_TCP_LIMIT_OUTPUT_BYTES"
+    net.core.netdev_max_backlog 8192 net.core.somaxconn 4096 net.ipv4.tcp_max_syn_backlog 8192
+    net.ipv4.tcp_fastopen 3 net.ipv4.tcp_mtu_probing 1 net.ipv4.tcp_tw_reuse 1
+    net.ipv4.ip_local_port_range "10000 65535" net.ipv4.tcp_slow_start_after_idle 0
+  )
+  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+    entries+=(net.ipv4.tcp_congestion_control bbr)
+  fi
+  local i
+  for ((i=0; i<${#entries[@]}; i+=2)); do
+    key="${entries[i]}"; value="${entries[i+1]}"
+    printf 'sysctl\t%s\t%s\n' "$key" "$value"
+  done
+  mtu="$(net_tune_mtu)"; iface="$(net_tune_default_iface 2>/dev/null || true)"
+  if [ -n "$mtu" ] && [ -n "$iface" ]; then printf 'mtu\t%s\t%s\n' "$iface" "$mtu"; fi
+}
+plan_network_tune() {
+  local kind key desired current
+  while IFS=$'\t' read -r kind key desired; do
+    current="$(net_tune_current "$kind" "$key" 2>/dev/null || true)"
+    printf '%s %s: %s -> %s\n' "$kind" "$key" "${current:-unsupported}" "$desired"
+  done < <(net_tune_plan_entries)
+  printf '%s\n' 'qdisc: 保留完整现有配置；不自动替换不可完整还原的根队列。' \
+    'boot files: 不写入 sysctl.d 或 modules-load.d；历史文件无快照时保留。'
+}
 apply_network_tune() {
+  case "${1:-}" in --dry-run|--plan) plan_network_tune; return ;; esac
   net_tune_requested || return 0
-  [ "$(id -u 2>/dev/null || echo 1)" = "0" ] || return 0
-  command_exists sysctl || return 0
-  # 冒烟测试环境不执行真实 sysctl/tc（免副作用）
-  if [ "${XM_TEST_MODE:-0}" = "1" ]; then
+  [ "${XM_TEST_MODE:-0}" != 1 ] || return 0
+  [ "$(id -u)" = 0 ] || return 1
+  local kind key desired rc=0 took_lock=0
+  if declare -F lock_owned_by_self >/dev/null && ! lock_owned_by_self; then
+    acquire_lock || return 1; took_lock=1
+  fi
+  if ! net_tune_state_prepare; then
+    print_err '无法安全写入调优快照，未修改内核。'
+    [ "$took_lock" = 0 ] || release_lock
+    return 1
+  fi
+  while IFS=$'\t' read -r kind key desired; do
+    net_tune_change "$kind" "$key" "$desired" || rc=1
+  done < <(net_tune_plan_entries)
+  [ "$took_lock" = 0 ] || release_lock || rc=1
+  if [ "$rc" = 0 ]; then _NET_TUNE_APPLIED=1; print_ok '网络调优已应用，原值记录可用于条件还原。'
+  else print_warn '部分调优未应用；原值快照已保留。'; fi
+  return "$rc"
+}
+restore_network_tune() {
+  local dry=0 kind key before after current id tmp state rc=0 took_lock=0
+  case "${1:-}" in --dry-run|--plan) dry=1 ;; esac
+  state="$(net_tune_state_file)"
+  if [ ! -f "$state" ]; then
+    print_info '没有本版本的调优快照；不猜测或删除旧版 sysctl/modules-load 配置。'
     return 0
   fi
-
-  net_tune_values
-  ensure_bbr_module
-  if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-    print_warn "当前内核不支持 BBR（可用: $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo unknown)），继续使用默认拥塞控制；这是内核/容器限制，不是 xm 未配置。"
+  [ ! -L "$state" ] || return 1
+  if [ "$dry" = 0 ]; then
+    if declare -F lock_owned_by_self >/dev/null && ! lock_owned_by_self; then
+      acquire_lock || return 1; took_lock=1
+    fi
+    net_tune_state_prepare || { [ "$took_lock" = 0 ] || release_lock; return 1; }
   fi
-  apply_sysctls
-  apply_fq_qdisc
-  apply_net_tune_mtu
-  _NET_TUNE_APPLIED=1
-  return 0
+  while IFS=$'\t' read -r id kind key before after; do
+    current="$(net_tune_current "$kind" "$key" 2>/dev/null || true)"
+    if [ "$current" != "$after" ] && [ "$current" != "$before" ]; then
+      print_warn "保留外部修改：$kind $key 当前=$current，期望己方值=$after"
+      rc=1; continue
+    fi
+    if [ "$dry" = 1 ]; then printf 'restore %s %s: %s -> %s\n' "$kind" "$key" "$current" "$before"; continue; fi
+    if [ "$current" != "$before" ]; then
+      net_tune_write "$kind" "$key" "$before" || { rc=1; continue; }
+      [ "$(net_tune_current "$kind" "$key")" = "$before" ] || { rc=1; continue; }
+    fi
+    tmp="$(mktemp "$(net_tune_state_dir)/.state.XXXXXX")" || { rc=1; break; }
+    jq --arg id "$id" 'del(.items[$id])' "$state" >"$tmp" && chmod 0600 "$tmp" && mv "$tmp" "$state" || {
+      rm -f "$tmp"; rc=1; break;
+    }
+  done < <(jq -r '.items|to_entries[]|[.key,.value.kind,.value.key,.value.before,.value.after]|@tsv' "$state")
+  if [ "$dry" = 0 ] && [ "$rc" = 0 ]; then rm -f "$state" || rc=1; _NET_TUNE_APPLIED=''; fi
+  [ "$took_lock" = 0 ] || release_lock || rc=1
+  return "$rc"
 }
-
-# watchdog 每轮补齐 fq qdisc（重启后内核会退回 fq_codel/pfifo_fast），
-# 已生效时不产生任何输出，避免每分钟刷日志。
-reapply_net_tune_qdisc() {
-  net_tune_requested || return 0
-  [ "$(id -u 2>/dev/null || echo 1)" = "0" ] || return 0
-  [ "${XM_TEST_MODE:-0}" = "1" ] && return 0
-  command_exists tc || return 0
-  net_tune_values
-  local iface qdisc
-  iface="$(net_tune_default_iface)" || return 0
-  qdisc="$(tc qdisc show dev "${iface}" 2>/dev/null || true)"
-  case "${qdisc}" in
-  *noqueue*) return 0 ;;
-  *"quantum ${NET_TUNE_FQ_QUANTUM}"*"initial_quantum ${NET_TUNE_FQ_INITIAL_QUANTUM}"*) return 0 ;;
-  esac
-  tc qdisc replace dev "${iface}" root fq quantum "${NET_TUNE_FQ_QUANTUM}" \
-    initial_quantum "${NET_TUNE_FQ_INITIAL_QUANTUM}" >/dev/null 2>&1 || true
-  return 0
-}
+# Watchdog must not repeatedly replace a queue now managed by another administrator.
+reapply_net_tune_qdisc() { return 0; }
 
 net_tune_status() {
   local iface
@@ -364,6 +330,8 @@ net_tune_menu() {
     echo
     echo "1. 重新应用 BBR+FQ+TCP 缓冲"
     echo "2. 查看当前生效参数"
+    echo "3. 只读查看变更计划"
+    echo "4. 条件还原本版本调优"
     echo "0. 返回"
     echo
     read -r -p "请选择: " choice || return 0
@@ -378,6 +346,8 @@ net_tune_menu() {
       echo
       pause_menu
       ;;
+    3) plan_network_tune; pause_menu ;;
+    4) restore_network_tune || print_warn "还原存在冲突，已保留记录。"; pause_menu ;;
     0) return 0 ;;
     *)
       print_warn "无效的选择。"

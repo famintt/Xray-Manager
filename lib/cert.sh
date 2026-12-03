@@ -81,8 +81,8 @@ ensure_tls_material() {
   printf '%s|%s' "$cert_file" "$key_file"
 }
 
-# 判断给定证书是否覆盖目标主机名：subject CN 或 SAN（DNS/IP）精确匹配，
-# 支持 DNS 通配证书（DNS:*.example.com 匹配 foo.example.com）。
+# 判断证书是否覆盖目标主机名：SAN 优先；没有 SAN 时才允许 DNS CN 回退。
+# DNS 通配符仅覆盖最左侧单个标签；IP 必须匹配 iPAddress SAN。
 # 用于分享链接跳过校验判定：证书主体不覆盖链接 SNI 时（如自定义证书 +
 # 伪装 SNI），客户端对证书的常规校验必然失败，必须追加 insecure/pinSHA256。
 # sidecar 证书校验：TUIC/Hysteria2 直接吃 cert/key 文件，若两者不是一对
@@ -101,26 +101,43 @@ validate_certificate_pair() {
   [ "${cpub}" = "${kpub}" ]
 }
 
+_cert_dns_matches() {
+  local pattern="${1,,}" host="${2,,}" base label
+  pattern="${pattern%.}"; host="${host%.}"
+  [ -n "${pattern}" ] && [ -n "${host}" ] || return 1
+  if [[ "${pattern}" == \*.* ]]; then
+    base="${pattern#*.}"
+    [[ "${base}" != *'*'* ]] && [[ "${host}" == *".${base}" ]] || return 1
+    label="${host%."${base}"}"
+    [ -n "${label}" ] && [[ "${label}" != *.* ]]
+  else
+    [ "${pattern}" = "${host}" ]
+  fi
+}
+
 cert_covers_host() {
-  local cert_file="$1" host="$2"
-  [ -f "${cert_file}" ] || return 1
-  [ -n "${host}" ] || return 1
-  local cn san entry base
-  cn="$(openssl x509 -in "${cert_file}" -noout -subject 2>/dev/null | sed -n 's/.*CN *= *\([^,]\{1,\}\).*/\1/p' || true)"
-  [ -n "${cn}" ] && [ "${cn}" = "${host}" ] && return 0
-  san="$(openssl x509 -in "${cert_file}" -noout -ext subjectAltName 2>/dev/null | grep -oE '(DNS|IP Address):[^, ]+' || true)"
-  while IFS= read -r entry; do
-    [ -n "${entry}" ] || continue
-    entry="${entry#*:}"
-    [ "${entry}" = "${host}" ] && return 0
-    case "${entry}" in
-    "*."*)
-      base="${entry#\*.}"
-      [ -n "${base}" ] && [ "${host}" != "${base}" ] && [[ "${host}" == *".${base}" ]] && return 0
-      ;;
-    esac
-  done <<<"${san}"
-  return 1
+  local cert_file="$1" host="$2" text cn san entry
+  [ -f "${cert_file}" ] && [ -n "${host}" ] || return 1
+  [[ "${host}" != *[[:space:][:cntrl:]]* ]] || return 1
+  case "${host}" in \[*\]) host="${host:1:${#host}-2}" ;; esac
+  text="$(openssl x509 -in "${cert_file}" -noout -text 2>/dev/null)" || return 1
+  # IP 只能匹配 iPAddress SAN；交给 OpenSSL 比较 IPv6 的等价写法，绝不回退 CN。
+  if [[ "${host}" == *:* ]] || [[ "${host}" =~ ^[0-9.]+$ ]]; then
+    openssl x509 -in "${cert_file}" -noout -checkip "${host}" >/dev/null 2>&1
+    return $?
+  fi
+  [[ "${host}" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+  if [[ "${text}" == *'X509v3 Subject Alternative Name:'* ]]; then
+    # SAN 存在时不再接受 CN（包括只有 IP/URI SAN、DNS SAN 不匹配的证书）。
+    san="$(printf '%s\n' "${text}" | sed -n '/X509v3 Subject Alternative Name:/{n; :a; /^[[:space:]]*X509v3 /q; /^[[:space:]]*Signature Algorithm:/q; p; n; ba;}' | grep -oE 'DNS:[^,[:space:]]+' || true)"
+    while IFS= read -r entry; do
+      [ -n "${entry}" ] || continue
+      _cert_dns_matches "${entry#DNS:}" "${host}" && return 0
+    done <<<"${san}"
+    return 1
+  fi
+  cn="$(openssl x509 -in "${cert_file}" -noout -subject -nameopt sep_multiline,sname,utf8 2>/dev/null | sed -n 's/^[[:space:]]*CN[[:space:]]*=[[:space:]]*//p' || true)"
+  _cert_dns_matches "${cn}" "${host}"
 }
 
 # 分享链接是否需要跳过证书校验（追加 insecure/pinSHA256/allowInsecure）：

@@ -45,7 +45,7 @@ pkg_install() {
 required_commands() {
   # unzip 不是硬性依赖：官方发布包是 .tar.gz，只有上游改用 .zip 时才需要，
   # 在解包处按需检查（Debian 11 等 EOL 系统装不上 unzip，实测会卡住安装）。
-  printf '%s\n' curl tar jq openssl awk sed grep find head mktemp install nohup tr hostname kill rm mv chmod cat cp
+  printf '%s\n' curl tar jq openssl awk sed grep find head mktemp install nohup tr hostname kill rm mv chmod cat cp flock stat sort
   if systemd_available; then
     printf '%s\n' systemctl
   elif openrc_available; then
@@ -119,20 +119,8 @@ ensure_binary_runs() {
 }
 
 sync_project_assets_from_source() {
-  if [ -z "${SOURCE_ROOT}" ]; then
-    return 0
-  fi
-
-  init_storage
-  install -d -m 700 "${LIB_DIR}" "${BASE_DIR}"
-  # 原子替换入口：源码目录直接执行时，sync 会覆盖正在运行的 xm 自身
-  install_atomic "${SOURCE_ROOT}/xm.sh" "${INSTALL_BIN}" 0755
-  for lib_file in "${SOURCE_ROOT}"/lib/*.sh; do
-    install_atomic "$lib_file" "${LIB_DIR}/$(basename "$lib_file")" 0644
-  done
-  install_atomic "${SOURCE_ROOT}/metadata/upstream.env" "${UPSTREAM_ENV}" 0644
-  install_atomic "${SOURCE_ROOT}/scripts/watchdog.sh" "${WATCHDOG_TARGET}" 0755
-  sanitize_permissions
+  [ -n "${SOURCE_ROOT:-}" ] || return 0
+  release_apply_tree "$SOURCE_ROOT"
 }
 
 install_release_bundle() {
@@ -200,20 +188,10 @@ install_release_bundle() {
     fi
   done
 
-  install -d -m 700 "${LIB_DIR}" "${BASE_DIR}"
-  # 先装共享库与 watchdog，最后原子替换入口 xm，保证入口加载到配套实现，
-  # 且更新期间正在运行的菜单不会读到被截断的脚本。
-  for lib_file in "${root_dir}"/lib/*.sh; do
-    install_atomic "$lib_file" "${LIB_DIR}/$(basename "$lib_file")" 0644 || {
-      print_err "写入 $(basename "$lib_file") 失败。"
-      return 1
-    }
-  done
-  install_atomic "${root_dir}/metadata/upstream.env" "${UPSTREAM_ENV}" 0644 || return 1
-  install_atomic "${root_dir}/scripts/watchdog.sh" "${WATCHDOG_TARGET}" 0755 || return 1
-  install_atomic "${root_dir}/xm.sh" "${INSTALL_BIN}" 0755 || return 1
-  sanitize_permissions
-  rm -rf "${tmpdir}"
+  local install_rc=0
+  release_apply_tree "$root_dir" || install_rc=$?
+  rm -rf -- "$tmpdir"
+  return "$install_rc"
 }
 
 extract_zip() {
@@ -256,9 +234,27 @@ install_xray_core() {
   extract_zip "${archive}" "${tmpdir}" || fatal "解压 xray 发行包失败（缺少 unzip/python3/bsdtar）。"
   binary="$(find "${tmpdir}" -type f -name xray | head -n 1)"
   [ -n "${binary}" ] || fatal "安装包中未找到 xray 可执行文件。"
-  # A08：整版本原子替换——直接 install 覆盖会在中断时留下半个二进制
-  install_atomic "${binary}" "${XRAY_BIN}" 0755
-  ensure_binary_runs "${XRAY_BIN}" "xray" version
+  # 先在候选位置验证可执行性与现有配置，不能先覆盖最后一份可用核心。
+  chmod 0755 "$binary" || return 1
+  ensure_binary_runs "$binary" "xray candidate" version || return 1
+  if [ -s "$CONFIG_FILE" ]; then
+    "$binary" run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || {
+      print_err "候选 xray 无法加载现有配置，保留旧核心。"; rm -rf "$tmpdir"; return 1;
+    }
+  fi
+  local previous=""
+  if [ -f "$XRAY_BIN" ]; then
+    previous="$(mktemp "$BASE_DIR/.xray-previous.XXXXXX")" || return 1
+    cp -p "$XRAY_BIN" "$previous" || return 1
+  fi
+  if ! install_atomic "$binary" "$XRAY_BIN" 0755 || ! "$XRAY_BIN" version >/dev/null 2>&1; then
+    if [ -n "$previous" ]; then
+      install_atomic "$previous" "$XRAY_BIN" 0755 || { print_err "旧核心恢复失败，保留 $previous"; return 1; }
+    else rm -f "$XRAY_BIN"; fi
+    rm -rf "$tmpdir"; [ -z "$previous" ] || rm -f "$previous"
+    return 1
+  fi
+  [ -z "$previous" ] || rm -f "$previous"
   rm -rf "${tmpdir}"
   print_ok "xray 已安装到 ${XRAY_BIN}"
 }
@@ -325,9 +321,8 @@ install_cloudflared_bin() {
   fallback_expected="${CLOUDFLARED_SHA256[$arch]:-}"
   runtime_mode="${CLOUDFLARED_ALLOW_RUNTIME_VERIFY:-0}"
 
-  # 最新版优先：能拿到 GitHub API 的版本+digest 时走完整 SHA256。
-  # 拿不到 digest 时不再 fail-closed 卡死安装，而是回退到固定版本（同样完整校验）——
-  # 这是"有时装不上"最常见的根因（API 被墙/限流/资产 digest 缺失）。
+  # 通过公开 Release 网页发现版本；摘要不可得时回退内置固定版本。
+  # 只有显式开启 runtime verify 才允许仅运行时版本校验。
   if [ "${CLOUDFLARED_LATEST:-false}" = "true" ]; then
     info="$(cloudflared_latest_info "${asset}" 2>/dev/null || true)"
     latest_version="${info%% *}"
@@ -375,74 +370,61 @@ install_cloudflared_bin() {
 }
 
 install_core() {
-  acquire_lock
-  ensure_dependencies
-  init_storage
-  sync_project_assets_from_source
-  install_xray_core
-  ensure_aux_cores_for_nodes
+  local took_install_lock=0 install_status=0
+  if ! lock_owned_by_self; then
+    acquire_lock || return 1
+    took_install_lock=1
+  fi
+  install_core_locked || install_status=$?
+  [ "$took_install_lock" = 0 ] || release_lock || install_status=1
+  return "$install_status"
+}
+
+install_core_locked() {
+  ensure_dependencies || return 1
+  init_storage || return 1
+  sync_project_assets_from_source || return 1
+  install_xray_core || return 1
+  ensure_aux_cores_for_nodes || return 1
   if argo_required; then
-    install_cloudflared_bin
+    install_cloudflared_bin || return 1
   else
     print_info "未启用 Argo：跳过 cloudflared 安装（仅 Argo 节点需要，节省磁盘与内存）。"
-    cleanup_unused_cloudflared
+    cleanup_unused_cloudflared || return 1
   fi
-  ensure_low_memory_guard
-  render_config
-  apply_network_tune
+  ensure_low_memory_guard || return 1
+  render_config || return 1
+  # 容器/精简内核可能禁止写 sysctl（Oracle NAT 只读）：调优失败只告警，不能中断安装。
+  apply_network_tune || print_warn "网络调优未应用（容器只读 sysctl 或精简内核），已跳过，不影响节点运行。"
   if systemd_available; then
-    create_systemd_units
+    create_systemd_units || return 1
   elif openrc_available; then
-    create_openrc_units
-    create_cron_watchdog
+    create_openrc_units || return 1
+    create_cron_watchdog || return 1
   else
-    create_cron_watchdog
+    create_cron_watchdog || return 1
   fi
-  start_service
-  restart_all_argo_nodes
-  sanitize_permissions
-  release_lock
+  start_service || return 1
+  restart_all_argo_nodes || return 1
+  sanitize_permissions || return 1
 }
 
 update_script() {
-  local latest_tag
-  # 首选 GitHub API；不可用时回退 jsdelivr 镜像索引（只接受 v0.0.0 语义化 tag，
-  # 防止二进制镜像等特殊 tag 混入）
-  latest_tag="$(curl -fsSL --retry 2 --retry-delay 2 --max-time 20 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null || true)"
-  if [ -z "${latest_tag}" ]; then
-    latest_tag="$(curl -fsSL --retry 2 --max-time 20 "https://data.jsdelivr.com/v1/package/gh/${REPO_OWNER}/${REPO_NAME}" 2>/dev/null | jq -r '.versions[]? | select(type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' 2>/dev/null | head -n 1 || true)"
-    [ -n "${latest_tag}" ] && print_info "GitHub API 不可用，已经 jsdelivr 获取最新版本：${latest_tag}"
-  fi
-  # XR-14：API 返回的 tag_name 未校验就拼进下载 URL；异常 tag（二进制镜像等）
-  # 会拼出错误地址甚至路径穿越。只接受 vX.Y.Z。
-  if [ -n "${latest_tag}" ] && ! [[ "${latest_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    print_err "最新发布版本号异常（${latest_tag}），已取消更新。"
-    return 1
-  fi
-  [ -n "${latest_tag}" ] || {
-    print_err "无法获取最新发布版本（GitHub API 与 jsdelivr 均不可用）。"
-    return 1
+  local latest_tag resolved rc=0
+  resolved="$(curl -fsSL --retry 1 --connect-timeout 10 --max-time 30 -o /dev/null -w '%{url_effective}' \
+    "https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest" 2>/dev/null)" || return 1
+  latest_tag="${resolved#https://github.com/$REPO_OWNER/$REPO_NAME/releases/tag/}"
+  [[ "$resolved" == "https://github.com/$REPO_OWNER/$REPO_NAME/releases/tag/$latest_tag" && "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+    print_err '发布页面未返回有效版本号。'; return 1;
   }
-  acquire_lock
-  # 更新失败必须返回菜单，而不是让 fatal/exit 把交互会话一起带走
-  if ! install_release_bundle "${latest_tag}"; then
-    release_lock
-    print_err "更新失败，当前版本保持可用。"
-    return 1
+  acquire_lock || return 1
+  install_release_bundle "$latest_tag" || rc=$?
+  release_lock || rc=1
+  if [ "$rc" != 0 ]; then
+    print_err '更新失败；请检查回退结果或保留的 .release-transaction 恢复材料。'
+    return "$rc"
   fi
-  sanitize_permissions
-  cleanup_unused_cloudflared || true
-  apply_network_tune || true
-  # 让运行中的服务与新版本文件保持一致（配置未变时仅为快速重启）
-  if [ -x "${XRAY_BIN}" ] && [ -f "${CONFIG_FILE}" ]; then
-    print_info "重启服务以应用新版本..."
-    start_service || true
-    restart_all_argo_nodes || true
-  fi
-  ensure_sub || true
-  release_lock
-  print_ok "项目文件已更新到 ${latest_tag}"
-  return 0
+  print_ok "项目文件与服务验收完成：$latest_tag"
 }
 
 uninstall_project() {
@@ -453,6 +435,11 @@ uninstall_project() {
   fi
 
   acquire_lock
+  if ! restore_network_tune; then
+    print_err "调优还原有冲突，保留快照并取消卸载；请先处理外部修改。"
+    release_lock
+    return 1
+  fi
   while IFS= read -r tag; do
     [ -n "${tag}" ] || continue
     stop_argo_node "${tag}"
@@ -480,7 +467,8 @@ uninstall_project() {
   rm -rf "${BASE_DIR}" "${LIB_DIR}" "${INSTALL_BIN}" "${XRAY_BIN}"
   # 数据面暂存目录（配置/证书副本）与二进制一起清掉，避免残留凭据
   rm -rf "${DATA_PLANE_DIR:-/var/lib/xray-manager/data}"
-  rm -f "${TUIC_BIN}" "${HYSTERIA_BIN}" "${NET_TUNE_SYSCTL_FILE}" 2>/dev/null || true
+  rm -f "${TUIC_BIN}" "${HYSTERIA_BIN}" 2>/dev/null || true
+  print_info "保留没有本版本快照所有权的历史 sysctl/modules-load 配置。"
   rm -f "${MTP_BIN:-/usr/local/bin/mtp}" 2>/dev/null || true
   print_info "保留 cloudflared（可能被其他项目共用）。"
   # 锁从外置目录持有：先删本项目目录再解锁，避免删到一半被新进程拿到锁
