@@ -319,3 +319,27 @@ tests/smoke.sh                冒烟测试
 - `xm rep` 会清空全部节点；执行前自动备份到 `backups/`。
 - Argo 临时域名会变化，以 `xm list` 最新输出为准。
 - 默认不自动推送 GitHub。
+
+## cloudflared 版本策略（默认跟随最新版）
+
+`cloudflared` 是 Argo 节点的隧道客户端。默认**跟随官方最新版**，同时始终校验摘要：
+
+- `CLOUDFLARED_CHANNEL=latest`（默认）：安装前用 `git ls-remote` 解析官方最新 tag
+  - 与内置固定版相同 → 使用 `metadata/upstream.env` 里的固定摘要
+  - 是已知新版本 → 使用本地 pin 缓存 `/usr/local/etc/xray-manager/cloudflared-pin.env` 中记录的摘要
+  - 首次见到的新版本 → 下载后计算 SHA256、写入缓存并告警，之后该版本再安装就强制校验
+  - 无法解析最新版（无 git / 网络不通）→ 回退内置固定版本，安装不中断
+- `CLOUDFLARED_CHANNEL=pin`：严格固定 `CLOUDFLARED_VERSION`，完全不联网查询
+
+官方 Release 不提供校验文件，摘要只能由首次下载时计算并记住；`latest` 模式的首次安装因此存在 TOFU 窗口，要求零窗口时用 `pin`。
+
+### 月度检查要求
+
+每月至少检查一次（或每次发版前）：
+
+```bash
+bash scripts/update-cloudflared-pin.sh --check
+bash scripts/update-cloudflared-pin.sh
+bash tests/smoke.sh
+```
+
