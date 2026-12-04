@@ -291,6 +291,12 @@ if [ "${_cf_out}" = "2099.2.2  tofu" ]; then pass "latest 新版本走 TOFU"; el
 _cf_out="$(cloudflared_latest_tag() { return 1; }; CLOUDFLARED_CHANNEL=latest; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
 case "${_cf_out}" in *" pin") pass "latest 查询失败回退固定版本" ;; *) fail "latest 查询失败回退固定版本 (actual [${_cf_out}])" ;; esac
 
+
+# --- 菜单 1 与 7 合并（v1.3.6）---
+if grep -q "1. 安装/更新（代码+组件+配置）" lib/menu.sh; then pass "菜单合并为安装/更新（代码+组件+配置）"; else fail "菜单合并为安装/更新（代码+组件+配置）"; fi
+if grep -q "更新项目文件" lib/menu.sh; then fail "菜单不再有独立的更新项目文件"; else pass "菜单不再有独立的更新项目文件"; fi
+if awk '/^update_all\(\)/,/^}/' lib/install.sh | grep -q "MANAGER_CHAIN_UPDATE"; then pass "update_all 先更新代码再装组件"; else fail "update_all 先更新代码再装组件"; fi
+if grep -q "^  core)" lib/cli.sh; then pass "CLI 提供 core 动作"; else fail "CLI 提供 core 动作"; fi
 if [ "${FAIL}" -gt 0 ]; then
   printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
   exit 1
