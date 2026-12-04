@@ -272,6 +272,10 @@ otter_write_server_toml "${OT_DIR}" "24444" "token-abc" 0
 if grep -q 'enable_quic = false' "${OT_DIR}/server.toml" && grep -q 'listen_quic = ""' "${OT_DIR}/server.toml"; then pass "otter server.toml 关闭 QUIC"; else fail "otter server.toml 关闭 QUIC"; fi
 rm -rf "${OT_DIR}"
 
+# --- fake-IP DNS 不应被当作真实解析 ---
+if argo_addr_is_fake_ip 198.18.1.12; then pass "fake-IP 地址被识别为非真实解析"; else fail "fake-IP 地址被识别为非真实解析"; fi
+if argo_addr_is_fake_ip 1.1.1.1; then fail "真实地址不误判为 fake-IP"; else pass "真实地址不误判为 fake-IP"; fi
+
 if [ "${FAIL}" -gt 0 ]; then
   printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
   exit 1

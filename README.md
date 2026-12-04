@@ -23,6 +23,10 @@ TUIC/Hysteria2 只在选择对应协议时下载和安装；不选择不会拉�
 
 CDN 默认传输为 **VLESS + XHTTP**；Argo 也可用 XHTTP，默认 **auto**（稳定优先；cloudflared 回源不支持 stream-one/stream-up 的全双工流），界面和命令行都可切换 WS / XHTTP / gRPC。
 
+## v1.3.3 修复 fake-IP DNS 误判
+
+Clash/v2rayN 的 TUN 常用 198.18.0.0/15 作为 fake-IP 段，会对任意域名作答。此前 `argo_domain_resolvable` 快路径直接采信本机解析结果，导致无效 Argo 域名被判定为"已发布"。现在 198.18.0.0/15 的应答不算解析成功，会继续走 DoH 核验。
+
 ## 快速安装
 
 ```bash
