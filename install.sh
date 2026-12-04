@@ -47,10 +47,10 @@ umask 077
 
 REPO_OWNER="famintt"
 REPO_NAME="Xray-Manager"
-PROJECT_VERSION="v1.3.1"
-PACKAGE_NAME="xray-manager-v1.3.1.tar.gz"
+PROJECT_VERSION="v1.3.2"
+PACKAGE_NAME="xray-manager-v1.3.2.tar.gz"
 # 发布流程：scripts/build-release-bundle.sh 构建可复现 bundle，其 SHA256 与此处一致
-PACKAGE_SHA256="20a7cea89e8ecd382ee34374dc349525a1975b5f9a0c16fb2ede7c85bb9a41fc"
+PACKAGE_SHA256="8c98681feff85d0828d7801e88915091f2596a77041e2e8bb96ea03be85c19d9"
 PACKAGE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${PROJECT_VERSION}/${PACKAGE_NAME}"
 
 INSTALL_BIN="/usr/local/bin/xm"
