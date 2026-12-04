@@ -276,6 +276,12 @@ rm -rf "${OT_DIR}"
 if argo_addr_is_fake_ip 198.18.1.12; then pass "fake-IP 地址被识别为非真实解析"; else fail "fake-IP 地址被识别为非真实解析"; fi
 if argo_addr_is_fake_ip 1.1.1.1; then fail "真实地址不误判为 fake-IP"; else pass "真实地址不误判为 fake-IP"; fi
 
+# --- 2026-12-04 审计整改断言 ---
+if grep -q "OTTER_ALLOW_UPSTREAM" lib/otter.sh; then pass "otter 下载失败关闭"; else fail "otter 下载失败关闭"; fi
+if grep -q "SHA256SUMS" lib/otter.sh; then fail "otter 官方分支不再依赖 SHA256SUMS"; else pass "otter 官方分支不再依赖 SHA256SUMS"; fi
+if grep -q "^NoNewPrivileges=yes" lib/otter.sh; then pass "otter systemd 单元禁止提权"; else fail "otter systemd 单元禁止提权"; fi
+if awk '/^start_service\(\)/,/^}/' lib/service.sh | grep -q "otter_sync_all"; then pass "start_service 同步 otter 侧车"; else fail "start_service 同步 otter 侧车"; fi
+
 if [ "${FAIL}" -gt 0 ]; then
   printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
   exit 1

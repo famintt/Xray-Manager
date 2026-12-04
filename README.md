@@ -27,6 +27,13 @@ CDN 默认传输为 **VLESS + XHTTP**；Argo 也可用 XHTTP，默认 **auto**�
 
 Clash/v2rayN 的 TUN 常用 198.18.0.0/15 作为 fake-IP 段，会对任意域名作答。此前 `argo_domain_resolvable` 快路径直接采信本机解析结果，导致无效 Argo 域名被判定为"已发布"。现在 198.18.0.0/15 的应答不算解析成功，会继续走 DoH 核验。
 
+## v1.3.4 审计整改（2026-12-04）
+
+- Otter 下载改为失败关闭（静态构建固定摘要；官方构建需显式 `OTTER_ALLOW_UPSTREAM=1` + `OTTER_UPSTREAM_SHA256`）
+- Otter 候选二进制校验后原子替换
+- Otter systemd 单元加 `NoNewPrivileges`/`PrivateTmp`/`ProtectSystem=strict`/`ReadWritePaths` 等收紧边界
+- `start_service` 与 `stop_service` 对称同步 Otter 侧车
+
 ## 快速安装
 
 ```bash

@@ -682,9 +682,7 @@ reload_service() {
   fi
   stop_service || return 1
   start_service || return 1
-  if [ "${XM_TEST_MODE:-0}" != "1" ] && ! otter_sync_all; then
-    print_warn "部分 otter 侧车节点未能启动，请检查 otter-<tag>.service。"
-  fi
+
   # A07/XR-06：就绪自检失败说明新配置的端口没起来（被占用/绑定失败），
   # 旧实现吞掉结果继续返回 0，调用方会当成部署成功并上报订阅。
   if [ "${XM_TEST_MODE:-0}" != "1" ]; then
@@ -783,6 +781,11 @@ start_service() {
   start_aux_services || { print_err "官方 sidecar 核心启动失败。"; return 1; }
   if [ "${XM_TEST_MODE:-0}" != 1 ]; then verify_data_plane_ready || return 1; fi
   print_ok "服务状态：$(service_state)"
+  # 启停对称：stop_service 会停掉 otter，启动后必须同步拉起，否则安装/更新/恢复
+  # 路径会出现"主服务成功、otter 仍停止"的半可用状态。
+  if [ "${XM_TEST_MODE:-0}" != "1" ] && ! otter_sync_all; then
+    print_warn "部分 otter 侧车节点未能启动，请检查 otter-<tag>.service。"
+  fi
 }
 
 ensure_singbox_ready() {
