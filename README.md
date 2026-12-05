@@ -1,9 +1,9 @@
 # Xray Manager（xm）
 
-## v1.4.3 cloudflared 跟随最新版时的解析修复
+## v1.4.4 cloudflared 跟随最新版时的解析修复
 
-- `cloudflared_resolve_target` 输出改为 TAB 分隔三段，空摘要不再被 `read` 吞掉导致模式字段错位。
-- 读取端统一 `IFS=$'\t'` 并校验 `mode` 非空。
+- `cloudflared_resolve_target` 输出改为以 `|` 分隔三段：`版本|摘要|模式`，空摘要不再被 `read` 吞掉导致模式字段错位。
+- 读取端统一 `IFS='|'` 并校验 `mode` 非空。
 - 冒烟测试按字段断言。
 
 ## v1.4.1 修复：Reality 与 Clash/OTTO 客户端不兼容
