@@ -303,9 +303,10 @@ if awk '/^install_core_locked\(\)/,/^}/' "${ROOT}/lib/install.sh" | grep -q 'xra
 if grep -qE "^CLOUDFLARED_CHANNEL=.*latest" "${ROOT}/metadata/upstream.env"; then pass "cloudflared 默认通道为 latest"; else fail "cloudflared 默认通道为 latest"; fi
 if declare -F cloudflared_resolve_target >/dev/null; then pass "cloudflared 通道解析器存在"; else fail "cloudflared 通道解析器存在"; fi
 _cf_out="$(cloudflared_latest_tag() { printf 2099.2.2; }; CLOUDFLARED_CHANNEL=latest; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
-if [ "${_cf_out}" = "2099.2.2  tofu" ]; then pass "latest 新版本走 TOFU"; else fail "latest 新版本走 TOFU (actual [${_cf_out}])"; fi
+_cf_a="$(printf '%s' "${_cf_out}" | cut -f1)"; _cf_b="$(printf '%s' "${_cf_out}" | cut -f2)"; _cf_c="$(printf '%s' "${_cf_out}" | cut -f3)"
+if [ "${_cf_a}" = "2099.2.2" ] && [ -z "${_cf_b}" ] && [ "${_cf_c}" = "tofu" ]; then pass "latest 新版本走 TOFU（空摘要不丢字段）"; else fail "latest 新版本走 TOFU (actual [${_cf_out}])"; fi
 _cf_out="$(cloudflared_latest_tag() { return 1; }; CLOUDFLARED_CHANNEL=latest; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
-case "${_cf_out}" in *" pin") pass "latest 查询失败回退固定版本" ;; *) fail "latest 查询失败回退固定版本 (actual [${_cf_out}])" ;; esac
+if [ "$(printf '%s' "${_cf_out}" | cut -f3)" = "pin" ]; then pass "latest 查询失败回退固定版本"; else fail "latest 查询失败回退固定版本 (actual [${_cf_out}])"; fi
 
 
 # --- 菜单 1 与 7 合并（v1.3.6）---

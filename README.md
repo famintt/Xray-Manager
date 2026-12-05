@@ -1,5 +1,11 @@
 # Xray Manager（xm）
 
+## v1.4.3 cloudflared 跟随最新版时的解析修复
+
+- `cloudflared_resolve_target` 输出改为 TAB 分隔三段，空摘要不再被 `read` 吞掉导致模式字段错位。
+- 读取端统一 `IFS=$'\t'` 并校验 `mode` 非空。
+- 冒烟测试按字段断言。
+
 ## v1.4.1 修复：Reality 与 Clash/OTTO 客户端不兼容
 
 `Xray-core 26.x` 的 Reality 服务端使用 **ML-KEM-768** 做认证，而 mihomo / sing-box 等 Go 客户端只做 X25519，握手时报 `REALITY authentication failed`（本机 mihomo 1.19.34 实测 000，Xray 客户端则正常）。内核已固定到 **v25.12.8**，实测 `204 / 1.07s`。同时加装“版本一致就跳过 20MB 重新下载”的判定。
