@@ -200,7 +200,9 @@ prepare() {
   : >"$LOCK_FILE"
 }
 
-# Include contents, modes, ownership and missing/new paths in rollback comparisons.
+# Include owned contents, modes, ownership and missing/new paths in rollback comparisons.
+# Shared dependencies are independently published; dedicated interleaving tests
+# prove rollback preserves them rather than rewinding another manager's bytes.
 # Journal material and the append-only mock call log are checked separately.
 fingerprint() {
   python3 - "$LIVE" <<'PY'
@@ -212,7 +214,7 @@ for current, dirs, files in os.walk(root):
     for name in sorted(dirs + files):
         path = os.path.join(current, name)
         rel = os.path.relpath(path, root)
-        if rel == 'control/events.log':
+        if rel in ('control/events.log', 'bin/mtp', 'bin/cloudflared'):
             continue
         st = os.lstat(path)
         body = hashlib.sha256(open(path, 'rb').read()).hexdigest() if stat.S_ISREG(st.st_mode) else None
@@ -373,6 +375,7 @@ case_sigkill_recovery() {
   capture preload preload
   assert_eq "$STATUS" 0 'preload recovery status with missing live modules'
   assert_eq "$(fingerprint)" "$before" 'SIGKILL recovery must restore complete installed tree'
+  cmp -s "$CASE/candidate/mtp.sh" "$MTP_BIN" || fail 'recovery rewound independently published shared mtp'
   assert_clean
 }
 case_entry_sigkill_recovery() {

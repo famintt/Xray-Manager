@@ -24,6 +24,11 @@ ensure_file_mode() {
 }
 
 storage_prepare_dirs() {
+  if [ "$LOCK_FILE" = /run/xray-manager/control.lock ]; then
+    [ ! -L /run/xray-manager ] || return 1
+    ensure_dir_mode /run/xray-manager 700 || return 1
+    [ "$(stat -c %u /run/xray-manager)" = 0 ] || return 1
+  fi
   ensure_dir_mode "${BASE_DIR}" 700 || return 1
   ensure_dir_mode "${LIB_DIR}" 700 || return 1
   ensure_dir_mode "${LOG_DIR}" 700 || return 1
@@ -155,6 +160,9 @@ acquire_lock() {
     release_lock
     return 1
   fi
+  if declare -F core_transaction_restore >/dev/null && [ -d "$BASE_DIR/.core-transaction" ]; then
+    core_transaction_restore || { release_lock; return 1; }
+  fi
 }
 
 try_acquire_lock() {
@@ -173,6 +181,9 @@ try_acquire_lock() {
   if ! state_transaction_recover_pending || ! storage_create_defaults; then
     release_lock
     return 1
+  fi
+  if declare -F core_transaction_restore >/dev/null && [ -d "$BASE_DIR/.core-transaction" ]; then
+    core_transaction_restore || { release_lock; return 1; }
   fi
 }
 
@@ -345,7 +356,7 @@ reconcile_state() {
 }
 
 state_snapshot_keys() {
-  printf '%s\n' nodes secrets config settings tuic hysteria certs data_plane sub_state
+  printf '%s\n' nodes secrets config settings tuic hysteria certs data_plane sub_state receipts
 }
 
 state_snapshot_path() {
@@ -359,6 +370,7 @@ state_snapshot_path() {
   certs) printf '%s' "${CERT_DIR}" ;;
   data_plane) printf '%s' "${DATA_PLANE_DIR:-/var/lib/xray-manager/data}" ;;
   sub_state) printf '%s' "${BASE_DIR}/sub" ;;
+  receipts) printf '%s' "${BASE_DIR}/receipts" ;;
   *) return 1 ;;
   esac
 }
@@ -372,7 +384,7 @@ backup_state() {
   for key in $(state_snapshot_keys); do
     path="$(state_snapshot_path "$key")" || return 1
     present=false; kind="file"
-    case "$key" in certs|data_plane|sub_state) kind=directory ;; esac
+    case "$key" in certs|data_plane|sub_state|receipts) kind=directory ;; esac
     if [ -e "$path" ] || [ -L "$path" ]; then
       if [ -L "$path" ] || { [ "$kind" = file ] && [ ! -f "$path" ]; } ||
          { [ "$kind" = directory ] && [ ! -d "$path" ]; }; then
@@ -411,11 +423,15 @@ restore_snapshot() {
   # 校验并暂存全集后才替换目标；暂存与目标同盘。失败材料留作重试。
   for key in $(state_snapshot_keys); do
     path="$(state_snapshot_path "$key")" || return 1
-    kind="file"; case "$key" in certs|data_plane|sub_state) kind=directory ;; esac
-    jq -e --arg path "$path" --arg kind "$kind" \
+    kind="file"; case "$key" in certs|data_plane|sub_state|receipts) kind=directory ;; esac
+    if [ "$key" = receipts ] && [ ! -e "$snapshot/receipts.json" ]; then
+      present=false
+    else
+      jq -e --arg path "$path" --arg kind "$kind" \
       '.path == $path and .kind == $kind and (.present | type == "boolean")' \
       "${snapshot}/${key}.json" >/dev/null || return 1
-    present="$(jq -r '.present' "${snapshot}/${key}.json")" || return 1
+      present="$(jq -r '.present' "${snapshot}/${key}.json")" || return 1
+    fi
     if [ "$present" = true ]; then
       [ ! -L "${snapshot}/${key}" ] || return 1
       if [ "$kind" = directory ]; then [ -d "${snapshot}/${key}" ] || return 1

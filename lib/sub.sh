@@ -455,11 +455,17 @@ sub_http_start() {
   fi
 
   if command_exists darkhttpd; then
-    nohup darkhttpd "${pub}" --port "${port}" --addr 127.0.0.1 \
-      >>"${log}" 2>&1 </dev/null &
+    (
+      close_inherited_lock_fd || exit 1
+      trap '' HUP
+      exec darkhttpd "${pub}" --port "${port}" --addr 127.0.0.1
+    ) >>"${log}" 2>&1 </dev/null &
   elif command_exists python3; then
-    nohup python3 -m http.server "${port}" --bind 127.0.0.1 --directory "${pub}" \
-      >>"${log}" 2>&1 </dev/null &
+    (
+      close_inherited_lock_fd || exit 1
+      trap '' HUP
+      exec python3 -m http.server "${port}" --bind 127.0.0.1 --directory "${pub}"
+    ) >>"${log}" 2>&1 </dev/null &
   else
     print_err "订阅服务需要 darkhttpd 或 python3，当前系统均不可用。"
     return 1
@@ -497,8 +503,11 @@ sub_tunnel_start() {
 
   : >"${log}"
   chmod 600 "${log}"
-  nohup "${CLOUDFLARED_BIN}" tunnel --no-autoupdate --protocol http2 \
-    --url "http://127.0.0.1:${port}" >>"${log}" 2>&1 </dev/null &
+  (
+    close_inherited_lock_fd || exit 1
+    trap '' HUP
+    exec "${CLOUDFLARED_BIN}" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:${port}"
+  ) >>"${log}" 2>&1 </dev/null &
   pid=$!
   write_pid_file "${pid_file}" "${pid}"
   # 订阅隧道只用于测试分发，域名出现在 cloudflared 日志即可；跳过 DoH

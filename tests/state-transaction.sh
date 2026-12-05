@@ -2,6 +2,7 @@
 # Real Linux/Bash; native /tmp fixtures; service/core/Argo calls are mocked.
 # shellcheck disable=SC2034,SC2317
 set -Eeuo pipefail
+export XM_CONFIRM_REPLACE=1
 umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SELF="$ROOT/tests/state-transaction.sh"

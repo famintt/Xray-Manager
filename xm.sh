@@ -7,7 +7,7 @@ set -eEuo pipefail
 umask 077
 
 PROJECT_NAME="Xray 管理器"
-SCRIPT_VERSION="1.4.5"
+SCRIPT_VERSION="1.5.0"
 REPO_OWNER="famintt"
 REPO_NAME="Xray-Manager"
 
@@ -33,6 +33,8 @@ DEFAULT_REALITY_SERVER="pypi.org"
 DEFAULT_TLS_SERVER="pypi.org"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+XM_READ_ONLY_REQUEST=0
+[ "${1:-}" != doctor ] || XM_READ_ONLY_REQUEST=1
 SOURCE_ROOT=""
 if [ -f "${SCRIPT_DIR}/lib/env.sh" ]; then
   SOURCE_ROOT="${SCRIPT_DIR}"

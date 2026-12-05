@@ -48,7 +48,8 @@ const document = {
   addEventListener(event, fn) { this.events[event] = fn; }, execCommand() { return true; }
 };
 const clipboard = { text: '', async writeText(t) { this.text = t; } };
-const context = { document, navigator: { clipboard }, window: {}, location: { reload() {} },
+let allowReplace = false;
+const context = { document, navigator: { clipboard }, window: { confirm() { return allowReplace; } }, location: { reload() {} },
   localStorage: { getItem() { return null; }, setItem() {} }, URL, Uint8Array, console,
   setTimeout() { return 0; }, clearTimeout() {}, btoa(s) { return Buffer.from(s, 'binary').toString('base64'); }, unescape, encodeURIComponent };
 context.globalThis = context;
@@ -58,7 +59,7 @@ const api = context.__xm;
 check(!!api, 'application initialized and test interface attached');
 const el = id => { const found = elements.get(id); assert(found, id); return found; };
 const set = (id, value) => { el(id).value = value; };
-const command = () => { api.regen(); return el('cmd').value; };
+const command = () => { api.regen(); return api.buildSbm(); };
 const has = (s, key) => new RegExp('(?:^|\\s)' + key + '=').test(s);
 set('cmd-form', 'xm');
 check(!has(command(), 'net_tune'), 'default tuning emits no opt-in');
@@ -129,5 +130,18 @@ check(api.applyCommandText("vlrt=2083 hypt=11443 name='HK' xm ins") >= 3, 'apply
 check(el('vlrt').value === '2083' && el('xm-tail').value === 'ins', 'applyCommandText updates protocol port and tail');
 set('xrpt', '2083'); api.validateForm();
 check(el('port-validation').style.display === '' && /冲突/.test(el('port-validation').textContent), 'duplicate active ports show conflict warning');
+set('xrpt', '2084'); set('uuid', '12345678-1234-4123-8123-123456789abc');
+set('passwd', 'SecretCase'); set('show-secrets', '');
+api.regen();
+check(!el('cmd').value.includes('SecretCase') && !el('cmd').value.includes('12345678-1234-4123-8123-123456789abc'), 'preview masks credentials by default');
+await el('copy').events.click();
+check(clipboard.text.includes('SecretCase') && clipboard.text.includes('12345678-1234-4123-8123-123456789abc'), 'copy preserves the full generated command');
+el('show-secrets').checked = true; api.regen();
+check(el('cmd').value.includes('SecretCase'), 'explicit reveal shows credentials');
+set('xm-tail', 'rep'); clipboard.text = 'unchanged';
+await el('copy').events.click();
+check(clipboard.text === 'unchanged', 'replacement copy requires action confirmation');
+allowReplace = true; await el('copy').events.click();
+check(clipboard.text.includes('XM_CONFIRM_REPLACE=') && clipboard.text.endsWith('xm rep'), 'confirmed replacement includes CLI confirmation flag');
 console.log('PASS ' + checks + ' frontend behavior checks (real inline code, mocked DOM; no shell execution)');
 })().catch(error => { console.error(error); process.exitCode = 1; });

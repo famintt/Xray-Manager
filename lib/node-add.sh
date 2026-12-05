@@ -198,6 +198,7 @@ add_vless_argo() {
     endpoint_domain=""
   fi
   acquire_lock
+  install_cloudflared_bin || { release_lock; fatal "Argo 依赖准备失败，节点未更改。"; }
   node_json="$(jq -n \
     --arg protocol "vless-${transport}-argo" --arg name "$name" --argjson port "$port" \
     --arg preferred_domain "$preferred_domain" --arg ws_path "$ws_path" \

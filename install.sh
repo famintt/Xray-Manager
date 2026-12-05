@@ -9,9 +9,8 @@ if [ -z "${XM_INSTALL_BOOTSTRAPPED:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
 
   has_cmd() { command -v "$1" >/dev/null 2>&1; }
 
-  # 用不到的依赖也一并安装（sudo/unzip/vim 非本脚本必需，但便于用户在纯净系统上运维），
-  # 包名全部硬编码为 alpine 官方命名，非 Alpine 发行版只提示不自动装。
-  MIN_PACKAGES="bash curl wget sudo unzip vim"
+  # Bootstrap only what is needed to read the verified manager package.
+  MIN_PACKAGES="bash curl ca-certificates"
 
   if has_cmd apk; then
     # 先更新索引再安装：纯净 Alpine 首次 apk add --no-cache 会因索引未初始化而失败，
@@ -21,7 +20,7 @@ if [ -z "${XM_INSTALL_BOOTSTRAPPED:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
     # shellcheck disable=SC2086
     apk add --no-cache ${MIN_PACKAGES} >/dev/null 2>&1 || true
     # 逐项兜底：apk 一次性批量装失败时逐个重试
-    if ! has_cmd bash || ! has_cmd curl || ! has_cmd wget; then
+    if ! has_cmd bash || ! has_cmd curl; then
       for pkg in ${MIN_PACKAGES}; do
         apk add --no-cache "${pkg}" >/dev/null 2>&1 || true
       done
@@ -47,10 +46,10 @@ umask 077
 
 REPO_OWNER="famintt"
 REPO_NAME="Xray-Manager"
-PROJECT_VERSION="v1.4.5"
-PACKAGE_NAME="xray-manager-v1.4.5.tar.gz"
+PROJECT_VERSION="v1.5.0"
+PACKAGE_NAME="xray-manager-${PROJECT_VERSION}.tar.gz"
 # 发布流程：scripts/build-release-bundle.sh 构建可复现 bundle，其 SHA256 与此处一致
-PACKAGE_SHA256="bd86a2bf649e09453012c67a74c7130aed709fc4db973c4079c0703f2f8031c7"
+PACKAGE_SHA256="8f940243f4879e4f1876a5dbaf1b1d7c30a319ecd4061e5b06e4772afe469330"
 PACKAGE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${PROJECT_VERSION}/${PACKAGE_NAME}"
 
 INSTALL_BIN="/usr/local/bin/xm"
@@ -68,14 +67,20 @@ fi
 download() {
   local url="$1"
   local out="$2"
+  local budget="${XM_DOWNLOAD_TIMEOUT:-300}" now deadline remain uptime unused
+  [[ "$budget" =~ ^[1-9][0-9]*$ ]] || return 2
+  read -r uptime unused </proc/uptime || return 1
+  deadline=$(( ${uptime%%.*} + budget ))
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --connect-timeout 10 "$url" -o "$out"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$out" "$url"
-  else
-    echo "需要安装 curl 或 wget。" >&2
-    exit 1
+    curl -fsSL --retry 0 --connect-timeout "$((budget < 10 ? budget : 10))" --max-time "$budget" "$url" -o "$out" && return 0
   fi
+  read -r uptime unused </proc/uptime || return 1
+  now="${uptime%%.*}"; remain=$((deadline - now))
+  [ "$remain" -gt 0 ] || return 124
+  if command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    timeout -s TERM -k 1 "$remain" wget -qO "$out" --tries=1 --timeout="$remain" "$url" && return 0
+  fi
+  return 1
 }
 
 sha256_file() {
@@ -167,7 +172,9 @@ resolve_action() {
 main() {
   local bundle action mtp_install_done
   bundle="$(mktemp)"
-  if ! download "${PACKAGE_URL}" "${bundle}"; then
+  if [ -n "${XM_LOCAL_BUNDLE:-}" ]; then
+    [ -f "$XM_LOCAL_BUNDLE" ] && [ ! -L "$XM_LOCAL_BUNDLE" ] && cp -- "$XM_LOCAL_BUNDLE" "$bundle" || { rm -f "$bundle"; exit 1; }
+  elif ! download "${PACKAGE_URL}" "${bundle}"; then
     rm -f "${bundle}"
     echo "下载发布包失败：${PACKAGE_URL}" >&2
     exit 1

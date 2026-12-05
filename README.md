@@ -1,5 +1,15 @@
 # Xray Manager（xm）
 
+## v1.5.0 事务更新、资源预算与数据面降权
+
+- Xray、TUIC、Hysteria2 按可信摘要和精确运行版本收敛，保存 JSON receipt；失败恢复状态与二进制。
+- 主 Xray 使用专用数据用户和 root 暂存配置；读取 cgroup 实际内存，对受管 Go 进程分配统一内存池。
+- 下载重试、工具切换与镜像共用总期限；doctor 只读；终端自动适配 NO_COLOR 与非 TTY。
+- 卸载先隔离再提交，失败恢复文件与原活动；保留共享 cloudflared 和 mtp。Otter 仅按精确进程身份管理。
+- Web 命令预览默认隐藏秘密；覆盖安装需确认。新增 Argo 在写节点前准备 cloudflared，子进程不继承管理锁。
+
+完整完成矩阵、验证命令、两轮实机结果及验收边界见 [升级验收记录](docs/FULL-UPGRADE-20261205.md)。
+
 ## v1.4.5 审计整改：cloudflared 摘要分支、停止/卸载保护与协议筛选批量化
 
 - `install_cloudflared_candidate` 的 `pin`/`latest` 分支此前跳过摘要校验（只认字面量 `sha256`），现统一强制 64 位摘要；`tofu` 由 `CLOUDFLARED_ALLOW_TOFU` 控制。

@@ -307,6 +307,17 @@ auto_install() {
   local ENV_VL_SNI ENV_XR_SNI ENV_GR_SNI ENV_WS_SNI ENV_XW_SNI ENV_GW_SNI ENV_HY_SNI ENV_TU_SNI
   local ENV_CDN_HOST ENV_CDN_PORT ENV_ARGO_CDN_HOST ENV_ARGO_CDN_PORT ENV_WS_PATH ENV_ARGO_MODE ENV_ARGO_TRANSPORT
   local AUTO_REALITY_PRIVATE AUTO_REALITY_PUBLIC AUTO_SHORT_ID
+  if [ -n "${sub_machine:-}" ]; then
+    local normalized_machine
+    normalized_machine="${sub_machine,,}"
+    [[ "$normalized_machine" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || { print_err 'sub_machine 需为 1–64 位字母、数字、点、下划线或连字符。'; return 2; }
+    [ "$normalized_machine" = "$sub_machine" ] || print_info "订阅机器标识规范化为：$normalized_machine"
+    export sub_machine="$normalized_machine"
+  fi
+  if [ "$action" = rep ] && [ -s "$NODES_FILE" ] && [ "$(jq 'length' "$NODES_FILE")" -gt 0 ] && [ "${XM_CONFIRM_REPLACE:-0}" != 1 ]; then
+    if [ -t 0 ]; then confirm_yes '覆盖安装将替换全部已有节点；确认继续？' || return 1
+    else print_err '覆盖安装需要显式 XM_CONFIRM_REPLACE=1；默认追加用 ins。'; return 2; fi
+  fi
 
   if [ -x /usr/local/bin/mm ] || [ -f /usr/local/etc/mihomo-manager/settings.json ]; then
     print_warn "检测到 Mihomo Manager。xm 与 mm 共用 cloudflared，且可能占用相同端口；建议同机只保留一套。"

@@ -8,6 +8,7 @@ export XM_TEST_MODE=1
 export BASE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xm-smoke.XXXXXX")"
 trap 'rm -rf -- "$BASE_DIR"' EXIT
 export LIB_DIR="${LIB_DIR:-${BASE_DIR}/lib}"
+export LOCK_FILE="${LOCK_FILE:-${BASE_DIR}/control.lock}"
 # XR-18：旧值写死作者本机的 WSL 路径，换机器/换用户的 CI 直接失败。
 # 优先用调用方传入的 XRAY_BIN，其次仓库内 tests/bin/xray，最后退回 PATH。
 if [ -z "${XRAY_BIN:-}" ]; then
@@ -304,10 +305,10 @@ if grep -qE "^CLOUDFLARED_CHANNEL=.*latest" "${ROOT}/metadata/upstream.env"; the
 if awk "/^install_cloudflared_candidate\(\)/,/^}/" "${ROOT}/lib/install.sh" | grep -q cloudflared_record_digest; then pass "TOFU 分支记录摘要"; else fail "TOFU 分支记录摘要"; fi
 if declare -F cloudflared_resolve_target >/dev/null; then pass "cloudflared 通道解析器存在"; else fail "cloudflared 通道解析器存在"; fi
 if grep -q "pin|latest|sha256" "${ROOT}/lib/install.sh"; then pass "cloudflared 候选接受 pin/latest"; else fail "cloudflared 候选接受 pin/latest"; fi
-if grep -q "stop_failed" "${ROOT}/lib/install.sh"; then pass "卸载聚合停止失败"; else fail "卸载聚合停止失败"; fi
+if bash "${ROOT}/tests/uninstall-transaction.sh" >/dev/null 2>&1; then pass "卸载隔离失败恢复、未知状态拒绝与共享入口保留"; else fail "卸载事务回归"; fi
 if awk '/^node_tags_by_protocol\(\)/,/^}/' "${ROOT}/lib/core.sh" | grep -q 'sort_by(.key)'; then pass "协议筛选单次 jq"; else fail "协议筛选单次 jq"; fi
 if grep -q 'value="ins" selected' "${ROOT}/interface/index.html"; then pass "网页默认追加式安装"; else fail "网页默认追加式安装"; fi
-_cf_out="$(cloudflared_latest_tag() { printf 2099.2.2; }; CLOUDFLARED_CHANNEL=latest; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
+_cf_out="$(cloudflared_latest_tag() { printf 2099.2.2; }; CLOUDFLARED_CHANNEL=latest; CLOUDFLARED_ALLOW_TOFU=1; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
 _cf_a="${_cf_out%%|*}"; _cf_r="${_cf_out#*|}"; _cf_b="${_cf_r%%|*}"; _cf_c="${_cf_r#*|}"
 if [ "${_cf_a}" = "2099.2.2" ] && [ -z "${_cf_b}" ] && [ "${_cf_c}" = "tofu" ]; then pass "latest 新版本走 TOFU（空摘要不丢字段）"; else fail "latest 新版本走 TOFU (actual [${_cf_out}])"; fi
 _cf_out="$(cloudflared_latest_tag() { return 1; }; CLOUDFLARED_CHANNEL=latest; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"

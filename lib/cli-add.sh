@@ -263,14 +263,18 @@ cli_status() {
       printf '服务: %s\n' "${state}"
       printf '节点: %s\n' "${n}"
       printf '配置: %s\n' "${CONFIG_FILE}"
+      component_status_text
       ;;
   esac
 }
 
 cli_doctor() {
   local fail=0 warn=0 cert avail_mb cc
-  init_storage
   printf '== %s doctor ==\n' "${SCRIPT_VERSION}"
+  component_status_text
+  printf '资源（只读）：\n'
+  resource_memory_snapshot
+  resource_budget_snapshot || { print_warn '资源预算未知。'; warn=$((warn + 1)); }
   if [ -x "${XRAY_BIN}" ]; then
     print_ok "内核可执行"
   else
@@ -284,7 +288,7 @@ cli_doctor() {
     fail=1
   fi
   if [ -x "${XRAY_BIN}" ] && [ -s "${CONFIG_FILE}" ]; then
-    if [ -n "${XRAY_BIN:-}" ] && "${XRAY_BIN}" run -test -c "${CONFIG_FILE}" >/dev/null 2>&1; then
+    if command_exists timeout && timeout -k 1 15 "${XRAY_BIN}" run -test -c "${CONFIG_FILE}" >/dev/null 2>&1; then
       print_ok "配置校验通过"
     else
       print_err "配置校验失败"
@@ -293,12 +297,27 @@ cli_doctor() {
   fi
   case "$(service_state)" in
     *运行中*) print_ok "服务运行中" ;;
+    未知*) print_warn '服务状态未知；请检查服务管理器。'; fail=1 ;;
     *) print_err "服务未运行"; fail=1 ;;
   esac
   if argo_required && [ ! -x "${CLOUDFLARED_BIN}" ]; then
     print_err "已启用 Argo 但缺少 cloudflared：${CLOUDFLARED_BIN}"
     fail=1
   fi
+  local tags tag protocol config binary pidfile port
+  tags="$(iter_node_tags)" || { print_err '节点清单读取失败。'; fail=1; tags=''; }
+  while IFS= read -r tag; do
+    [ -n "$tag" ] || continue
+    protocol="$(node_value "$tag" protocol)" || { fail=1; continue; }
+    case "$protocol" in
+      tuic-v5) config="$TUIC_CONFIG_FILE"; binary="$TUIC_BIN"; pidfile="$TUIC_PID_FILE" ;;
+      hy2) config="$HYSTERIA_CONFIG_FILE"; binary="$HYSTERIA_BIN"; pidfile="$HYSTERIA_PID_FILE" ;;
+      otter) otter_node_ready "$tag" || { print_err "Otter 未就绪：$tag"; fail=1; }; continue ;;
+      *-argo) aux_pid_alive "$RUNTIME_DIR/$tag.pid" "$CLOUDFLARED_BIN" || { print_err "Argo 未就绪：$tag"; fail=1; }; continue ;;
+      *) continue ;;
+    esac
+    port="$(aux_config_port "$config")" && aux_listener_ready "$pidfile" "$binary" "$port" || { print_err "sidecar 未就绪：$tag"; fail=1; }
+  done <<<"$tags"
   if [ -d "${CERT_DIR}" ] && command_exists openssl; then
     while IFS= read -r cert; do
       [ -n "${cert}" ] || continue

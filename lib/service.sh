@@ -181,6 +181,28 @@ stage_data_plane_config() (
   data_plane_commit_file "${tmp}" "${dst}"
 )
 
+stage_xray_data_plane_config() (
+  local tmp='' path target mapping='{}' sources field
+  trap '[ -z "$tmp" ] || rm -f -- "$tmp"' EXIT
+  data_plane_source_file "$CONFIG_FILE" && prepare_data_plane_permissions || return 1
+  sources="$(jq -r '[..|objects|(.certificateFile?,.keyFile?)|strings]|unique[]' "$CONFIG_FILE")" || return 1
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in "$CERT_DIR"/*) ;; *) print_err "核心证书不在受管目录：$path"; return 1 ;; esac
+    data_plane_source_file "$path" || return 1
+    target="$DATA_PLANE_DIR/certs/$(sha256_file "$path")" || return 1
+    tmp="$(mktemp "$DATA_PLANE_DIR/certs/.stage.XXXXXX")" || return 1
+    cat -- "$path" >"$tmp" && data_plane_commit_file "$tmp" "$target" || return 1
+    tmp=''
+    mapping="$(jq --arg p "$path" --arg t "$target" '.+{($p):$t}' <<<"$mapping")" || return 1
+  done <<<"$sources"
+  tmp="$(mktemp "$DATA_PLANE_DIR/.stage.XXXXXX")" || return 1
+  jq --argjson paths "$mapping" 'walk(if type=="object" then
+    (if .certificateFile? then .certificateFile=$paths[.certificateFile] else . end) |
+    (if .keyFile? then .keyFile=$paths[.keyFile] else . end) else . end)' "$CONFIG_FILE" >"$tmp" || return 1
+  data_plane_commit_file "$tmp" "$DATA_PLANE_DIR/xray.json"
+)
+
 # util-linux setpriv; BusyBox setpriv has no --reuid. Probe all flags we use.
 data_plane_setpriv_supported() {
   command_exists setpriv || return 1
@@ -327,43 +349,30 @@ kill_pid_file() {
   return 0
 }
 
+# Divide one managed-process pool; floors must never multiply a host limit.
+resource_budget_snapshot() {
+  local kb pct="${XM_GOMEM_LIMIT_PCT:-60}" pool count=0 weight=3 nodes="{}" sub=0
+  kb="$(effective_memory_kb)" || return 1
+  [[ "$pct" =~ ^[1-9][0-9]?$ ]] && [ "$pct" -le 85 ] || return 2
+  [ ! -f "$NODES_FILE" ] || nodes="$(cat "$NODES_FILE")" || return 1
+  count="$(jq '[.[] | select(.protocol=="tuic-v5" or .protocol=="hy2" or .protocol=="otter" or (.protocol|endswith("-argo")))] | length' <<<"$nodes")" || return 1
+  if declare -F sub_enabled >/dev/null && sub_enabled; then sub=2; fi
+  weight=$((weight + count + sub))
+  pool=$((kb * pct / 100 / 1024))
+  printf 'effective_kb=%s\nmanaged_pool_mb=%s\nreserve_mb=%s\nweight=%s\ncore_mb=%s\nsidecar_mb=%s\n'     "$kb" "$pool" "$((kb / 1024 - pool))" "$weight" "$((pool * 3 / weight))" "$((pool / weight))"
+}
+
 compute_go_mem_limit_mb() {
-  local pct="${XM_GOMEM_LIMIT_PCT:-45}"
-  local floor_mb="${XM_GOMEM_FLOOR_MB:-32}"
-  local total_kb limit_mb v
-
-  total_kb="$(awk '/^(MemTotal|MemTotal:)/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
-  [ -n "${total_kb}" ] || total_kb=0
-
-  local f
-  for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.high; do
-    [ -r "${f}" ] || continue
-    v="$(tr -d ' \r\n' <"${f}" 2>/dev/null || true)"
-    [ -n "${v}" ] || continue
-    [ "${v}" = "max" ] && continue
-    [[ "${v}" =~ ^[0-9]+$ ]] || continue
-    [ "${v}" -le 0 ] && continue
-    if [ "${total_kb}" -le 0 ] || [ "$((v / 1024))" -lt "${total_kb}" ]; then
-      total_kb=$((v / 1024))
-    fi
-  done
-
-  if [ "${total_kb}" -le 0 ]; then
-    return 1
-  fi
-
-  limit_mb=$((total_kb * 1024 * pct / 100 / 1024 / 1024))
-  if [ "${limit_mb}" -lt "${floor_mb}" ]; then
-    limit_mb="${floor_mb}"
-  fi
-  printf '%s' "${limit_mb}"
+  local role="${1:-core}" key
+  case "$role" in core) key=core_mb ;; argo|hysteria|tuic|subscription) key=sidecar_mb ;; *) return 2 ;; esac
+  resource_budget_snapshot | awk -F= -v k="$key" '$1==k && $2>0 {print $2}'
 }
 
 go_mem_limit_value() {
   local mb
-  mb="$(compute_go_mem_limit_mb 2>/dev/null || true)"
-  [ -n "${mb}" ] || return 0
-  printf '%sMiB' "${mb}"
+  mb="$(compute_go_mem_limit_mb "${1:-core}")" || return 1
+  [ -n "$mb" ] || return 0
+  printf '%sMiB' "$mb"
 }
 
 systemd_available() {
@@ -392,6 +401,7 @@ systemd_quote_value() {
 }
 
 create_systemd_units() {
+  stage_xray_data_plane_config || return 1
   # Active sidecar paths must exist before systemd builds its mount namespace.
   # Xray-only installs keep sidecar accounts and storage lazy.
   if [ -f "${TUIC_CONFIG_FILE}" ] || [ -f "${HYSTERIA_CONFIG_FILE}" ]; then
@@ -440,15 +450,16 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-WorkingDirectory=${BASE_DIR}
-ExecStartPre=-/bin/mkdir -p ${BASE_DIR}/logs ${RUNTIME_DIR}
-ExecStartPre=${XRAY_BIN} run -test -c ${CONFIG_FILE}
+User=${DATA_PLANE_USER}
+Group=${DATA_PLANE_GROUP}
+WorkingDirectory=${DATA_PLANE_DIR}
+ExecStartPre=${XRAY_BIN} run -test -c ${DATA_PLANE_DIR}/xray.json
 ${mem_line}
 ${gogc_line}
 ${memory_high_line}
 ${memory_max_line}
 ${nofile_line}
-ExecStart=${XRAY_BIN} run -c ${CONFIG_FILE}
+ExecStart=${XRAY_BIN} run -c ${DATA_PLANE_DIR}/xray.json
 Restart=on-failure
 UMask=0077
 NoNewPrivileges=yes
@@ -472,6 +483,7 @@ SystemCallFilter=~@privileged
 SystemCallErrorNumber=EPERM
 # SEC-03：只需要绑定特权端口；CAP_NET_RAW 对代理进程非必需，收窄以降低被利用面。
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 OOMPolicy=kill
 OOMScoreAdjust=-100
@@ -481,8 +493,7 @@ MemorySwapMax=0
 # SEC-03：ProtectSystem=strict 下只有显式列出的路径可写。旧值 ReadWritePaths=${BASE_DIR}
 # 让节点/密钥/证书整个数据目录都可写；运行期其实只需要日志与 runtime。
 # ReadOnlyPaths 显式声明配置与证书仍需可读（strict 已只读，这里固定语义，避免以后放宽）。
-ReadOnlyPaths=${CONFIG_FILE} ${CERT_DIR}
-ReadWritePaths=${LOG_DIR} ${RUNTIME_DIR}
+ReadOnlyPaths=${DATA_PLANE_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -534,6 +545,7 @@ EOF
 }
 
 create_openrc_units() {
+  stage_xray_data_plane_config || return 1
   local mem_line gogc_line
   local mem_limit
   mem_line=""
@@ -551,8 +563,8 @@ create_openrc_units() {
 
 name="${SERVICE_NAME}"
 description="Xray Manager"
-command="${XRAY_BIN}"
-command_args="run -c ${CONFIG_FILE}"
+command="${INSTALL_BIN}"
+command_args="_run-core"
 command_background=true
 pidfile="${PID_FILE}"
 
@@ -589,22 +601,37 @@ create_cron_watchdog() {
   ) | crontab -
 }
 
-service_state() {
+# Absence is a positive result, not a failed status query. In particular an
+# unavailable systemd bus must never be interpreted as a fresh installation.
+service_definition_absent() {
   if systemd_available; then
-    if systemctl is-active --quiet "${SERVICE_NAME}"; then
-      printf '运行中'
-    else
-      printf '已停止'
-    fi
+    local load_state
+    load_state="$(systemctl show --property=LoadState --value "${SERVICE_NAME}" 2>/dev/null)" || return 1
+    [ "$load_state" = not-found ]
+  elif openrc_available; then
+    [ ! -e "$OPENRC_SERVICE_FILE" ] && [ ! -L "$OPENRC_SERVICE_FILE" ]
+  else
+    return 1
+  fi
+}
+
+service_state() {
+  if service_definition_absent; then printf '未安装'; return 0; fi
+  if systemd_available; then
+    local state rc=0
+    state="$(systemctl is-active "${SERVICE_NAME}" 2>/dev/null)" || rc=$?
+    case "$state:$rc" in
+      active:0) printf '运行中' ;;
+      inactive:3|failed:3) printf '已停止' ;;
+      *) printf '未知（%s）' "${state:-查询失败}" ;;
+    esac
     return 0
   fi
 
   if openrc_available; then
-    if rc-service "${SERVICE_NAME}" status >/dev/null 2>&1; then
-      printf '运行中'
-    else
-      printf '已停止'
-    fi
+    local rc=0
+    rc-service "${SERVICE_NAME}" status >/dev/null 2>&1 || rc=$?
+    case "$rc" in 0) printf '运行中' ;; 3) printf '已停止' ;; *) printf '未知（查询失败 %s）' "$rc" ;; esac
     return 0
   fi
 
@@ -621,7 +648,7 @@ service_state() {
 stop_service() {
   local log_file="${BASE_DIR}/logs/xray.log" reason_file="${BASE_DIR}/logs/stop_reason.log" prev_file="${BASE_DIR}/logs/stop_reason.prev.log" status=0
   stop_aux_services || status=1
-  if [ "${XM_TEST_MODE:-0}" != "1" ]; then otter_stop_all || true; fi
+  if [ "${XM_TEST_MODE:-0}" != "1" ]; then otter_stop_all || status=1; fi
   if [ -s "${log_file}" ]; then
     if [ -s "${reason_file}" ] && [ ! -L "${reason_file}" ]; then
       cp -p -- "${reason_file}" "${prev_file}" 2>/dev/null || true
@@ -631,13 +658,15 @@ stop_service() {
     chmod 600 "${reason_file}" 2>/dev/null || true
   fi
   if systemd_available; then
-    if ! systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1; then
+    if service_definition_absent; then
+      : # A failed fresh-install transaction may not have created a unit yet.
+    elif ! systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1; then
       # 停止失败即失败；is-active 查询失败不能当作“已停止”。
       print_warn "停止 ${SERVICE_NAME} 失败（systemctl stop 返回非零）。"
       status=1
     fi
   elif openrc_available; then
-    rc-service "${SERVICE_NAME}" stop >/dev/null 2>&1 || status=1
+    if ! service_definition_absent; then rc-service "${SERVICE_NAME}" stop >/dev/null 2>&1 || status=1; fi
     kill_pid_file "${PID_FILE}" "${XRAY_BIN}" || status=1
   else
     kill_pid_file "${PID_FILE}" "${XRAY_BIN}" || status=1
@@ -648,7 +677,7 @@ stop_service() {
 ensure_low_memory_guard() {
   local total_kb avail_mb low_mb
   low_mb="${XM_LOW_MEM_MB:-200}"
-  total_kb="$(awk '/^(MemTotal|MemTotal:)/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+  total_kb="$(effective_memory_kb 2>/dev/null || true)"
   [ -n "${total_kb}" ] || return 0
   avail_mb=$((total_kb / 1024))
   if [ "${avail_mb}" -lt "${low_mb}" ]; then
@@ -774,6 +803,7 @@ start_service() {
   [ -x "${XRAY_BIN}" ] || fatal "尚未安装 xray。"
   rotate_log_file "${BASE_DIR}/logs/xray.log" || true
   "${XRAY_BIN}" run -test -c "${CONFIG_FILE}" >/dev/null || return 1
+  if [ "${XM_TEST_MODE:-0}" != 1 ]; then stage_xray_data_plane_config || return 1; fi
   warn_if_bindv6only
 
   local mem_limit
@@ -796,21 +826,25 @@ start_service() {
     if go_gc_requested; then
       env_prefix+=(GOGC="off")
     fi
-    if [ "${#env_prefix[@]}" -gt 0 ]; then
-      nohup env "${env_prefix[@]}" "${XRAY_BIN}" run -c "${CONFIG_FILE}" >>"${BASE_DIR}/logs/xray.log" 2>&1 </dev/null &
-    else
-      nohup "${XRAY_BIN}" run -c "${CONFIG_FILE}" >>"${BASE_DIR}/logs/xray.log" 2>&1 </dev/null &
-    fi
+    (
+      trap '' HUP
+      close_inherited_lock_fd
+      [ "${#env_prefix[@]}" -eq 0 ] || export "${env_prefix[@]}"
+      cd "$DATA_PLANE_DIR" || exit 1
+      XM_BIND_LOW_PORT=1 run_data_plane "$XRAY_BIN" run -c "$DATA_PLANE_DIR/xray.json"
+    ) >>"${BASE_DIR}/logs/xray.log" 2>&1 </dev/null &
     write_pid_file "${PID_FILE}" "$!" || return 1
   fi
 
+  [ "${XM_MAIN_ONLY:-0}" != 1 ] || return 0
   start_aux_services || { print_err "官方 sidecar 核心启动失败。"; return 1; }
   if [ "${XM_TEST_MODE:-0}" != 1 ]; then verify_data_plane_ready || return 1; fi
   print_ok "服务状态：$(service_state)"
   # 启停对称：stop_service 会停掉 otter，启动后必须同步拉起，否则安装/更新/恢复
   # 路径会出现"主服务成功、otter 仍停止"的半可用状态。
   if [ "${XM_TEST_MODE:-0}" != "1" ] && ! otter_sync_all; then
-    print_warn "部分 otter 侧车节点未能启动，请检查 otter-<tag>.service。"
+    print_err "部分 otter 侧车节点未能启动，请检查 otter-<tag>.service。"
+    return 1
   fi
 }
 

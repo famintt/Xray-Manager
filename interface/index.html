@@ -111,6 +111,9 @@
       *, *::before, *::after { transition: none !important; animation: none !important; }
     }
     .card h2 { margin: 0 0 6px; font-size: 19px; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 3px solid var(--acc); outline-offset: 3px; }
+    .impact { padding: 12px; margin: 12px 0; border: 1px solid var(--acc); border-radius: 10px; overflow-wrap: anywhere; }
+    @media (max-width: 400px) { .wrap { padding: 0 12px; } .card { padding: 14px; } .out-tools { flex-wrap: wrap; } .out-tools button { max-width: 100%; white-space: normal; } }
     .card h3 { margin: 16px 0 8px; font-size: 15px; color: var(--acc); }
     .card h3:first-of-type { margin-top: 10px; }
     .col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
@@ -689,7 +692,10 @@
           <button id="import-cancel" class="ghost" type="button">收起</button>
         </div>
       </div>
-      <textarea id="cmd" readonly spellcheck="false" aria-label="生成的 SSH 一键命令"></textarea>
+      <div id="operation-impact" class="impact" role="status" aria-live="polite"></div>
+      <label><input id="show-secrets" type="checkbox"> 显示命令中的密码与密钥</label>
+      <textarea id="cmd" readonly spellcheck="false" aria-label="命令预览（默认遮蔽秘密；复制按钮复制完整命令）"></textarea>
+      <p class="hint">预览默认遮蔽 UUID、密码、私钥与令牌。复制的完整命令包含秘密，请只粘贴到受信 SSH 终端。</p>
       <p class="hint">提示：整段复制粘贴到 SSH 终端回车即可执行（支持快捷键 Ctrl/Cmd+Enter 快速复制）。字符串值已用英文单引号包裹，含特殊字符的密码也不会被截断；留空的项目不会出现在命令里。</p>
     </section>
   </div>
@@ -974,7 +980,7 @@
       envs.push(['sub_token', qv(subToken)]);
       envs.push(['sub_api', qv(val('sub-api') || 'cloudflare')]);
       envs.push(['sub_target', qv(val('sub-target') || 'SingBox')]);
-      var storeMachine = val('sub-machine');
+      var storeMachine = val('sub-machine').toLowerCase();
       if (storeMachine) envs.push(['sub_machine', qv(storeMachine)]);
       var shared = $id('sub-shared') && $id('sub-shared').checked;
       if (shared) {
@@ -985,6 +991,7 @@
       var collection = val('sub-collection');
       if (collection) envs.push(['sub_collection', qv(collection)]);
     }
+    if (tail === 'rep') envs.push(['XM_CONFIRM_REPLACE', qv('1')]);
     return wrapCmd(envs, tail);
   }
 
@@ -1081,11 +1088,27 @@
     return keys.length;
   }
 
+  var generatedCommand = "";
+  function maskCommandSecrets(command) {
+    var secret = /^(uuid|passwd|password|reality_private|argo_token|sub_token|sub_report_token|sub_read_token|key_b64|cert_b64|ot_token|mtsecret|mt_secret)$/;
+    var values = parseBashAssignments(command);
+    Object.keys(values).forEach(function (key) {
+      if (!secret.test(key)) return;
+      var prefix = key + "=";
+      command = command.split(prefix + qv(values[key])).join(prefix + qv("[已隐藏]"));
+      if (/^[A-Za-z0-9._:-]+$/.test(values[key])) command = command.split(prefix + values[key]).join(prefix + qv("[已隐藏]"));
+    });
+    return command;
+  }
   function regen() {
     syncArgo(); syncCert(); syncWs(); syncMtp(); syncReality(); syncAdvanced(); syncSub(); syncAction(); syncForm();
     validateForm();
     var command = buildSbm();
-    $id('cmd').value = command;
+    generatedCommand = command;
+    var show = $id('show-secrets');
+    $id('cmd').value = show && show.checked ? command : maskCommandSecrets(command);
+    var impact = $id('operation-impact');
+    if (impact) impact.textContent = (val('xm-tail') === 'rep' ? '覆盖：将替换全部已有节点，并创建状态备份。' : '追加：保留已有节点，添加所选协议。') + ' 组件：Xray；启用 TUIC/Hysteria2/Argo 时同步准备对应组件。';
     $id('copy').disabled = command.charAt(0) === '#';
   }
 
@@ -1219,7 +1242,13 @@
 
   $id('copy').addEventListener('click', async function () {
     regen();
-    if (!$id('copy').disabled) flashBtn($id('copy'), await copyText($id('cmd').value));
+    if ($id('copy').disabled) {
+      var invalid = document.querySelectorAll('input.invalid');
+      if (invalid[0] && invalid[0].focus) invalid[0].focus();
+      return;
+    }
+    if (val('xm-tail') === 'rep' && !window.confirm('覆盖操作会替换已有节点，确认复制覆盖命令？')) return;
+    flashBtn($id('copy'), await copyText(generatedCommand));
   });
   $id('reset').addEventListener('click', function () { location.reload(); });
 

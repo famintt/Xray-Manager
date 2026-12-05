@@ -30,7 +30,7 @@ release_validate_tree() {
   [ -d "$root/lib" ] && [ -f "$root/VERSION" ] && [ -f "$root/metadata/upstream.env" ] || return 1
   [ -z "$(find "$root" -type l -print -quit)" ] || return 1
   version="$(tr -d '\r\n' <"$root/VERSION")"
-  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$ ]] || return 1
   for entry in xm.sh mtp.sh scripts/watchdog.sh; do
     [ -f "$root/$entry" ] && bash -n "$root/$entry" || return 1
   done
@@ -98,6 +98,10 @@ release_restore() {
   local id path present mode rc=0
   release_phase restoring || return 1
   while IFS=$'\t' read -r id present mode path; do
+    # Another manager may have published a verified shared dependency since
+    # this journal began. An older backup (or an absence marker) is not proof
+    # that this transaction still owns the current bytes.
+    case "$path" in "${CLOUDFLARED_BIN:-/usr/local/bin/cloudflared}"|"${MTP_BIN:-/usr/local/bin/mtp}") continue ;; esac
     release_regular_path "$path" || { rc=1; continue; }
     if [ "$present" = 1 ]; then
       release_atomic_copy "$RELEASE_JOURNAL/files/$id" "$path" "$mode" || rc=1
@@ -176,6 +180,14 @@ release_engine_apply() {
     release_atomic_copy "$root/xm.sh" "$INSTALL_BIN" 0755 || return 1
   release_phase validating || return 1
   if [ -f "$RELEASE_JOURNAL/snapshot" ]; then release_runtime "$root" check || return 1; fi
+  local code_receipt version
+  mkdir -p "$BASE_DIR/receipts" && chmod 700 "$BASE_DIR/receipts" || return 1
+  code_receipt="$(mktemp "$BASE_DIR/receipts/.code-stage.XXXXXX")" || return 1
+  version="$(tr -d '\r\n' <"$root/VERSION")"
+  jq -n --arg version "$version" --arg at "$(date -u +%FT%TZ)" \
+    '{schema:1,stage:"code",version:$version,status:"committed",verified_at:$at}' >"$code_receipt" && \
+    release_atomic_copy "$code_receipt" "$BASE_DIR/receipts/code-stage.json" 0600 || return 1
+  rm -f -- "$code_receipt"
   release_phase committed || return 1
   trap - EXIT INT TERM
   rm -rf -- "$RELEASE_JOURNAL"
@@ -239,6 +251,10 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     --apply) release_engine_apply "$2" ;;
     --recover)
       # Preload calls this before any replaceable module is sourced.
+      if [ "$LOCK_FILE" = /run/xray-manager/control.lock ]; then
+        [ ! -L /run/xray-manager ] && install -d -m 0700 /run/xray-manager || exit 1
+        [ "$(stat -c %u /run/xray-manager)" = 0 ] || exit 1
+      fi
       exec {recovery_fd}>"$LOCK_FILE"
       flock -w "${LOCK_TIMEOUT:-30}" "$recovery_fd" || exit 1
       # Old service launchers may inherit descriptors; unlock the shared open

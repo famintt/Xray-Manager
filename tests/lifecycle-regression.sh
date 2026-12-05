@@ -57,9 +57,13 @@ print_ok() { record success; }
 fatal() { reject "fatal $*"; }
 rotate_log_file() { record rotate; }
 warn_if_bindv6only() { record bindv6; }
+stage_xray_data_plane_config() { :; }
+otter_stop_all() { :; }
+otter_sync_all() { :; }
 go_mem_limit_value() { record memory; printf 64MiB; }
 systemd_available() { [ "${BACKEND}" = systemd ]; }
 openrc_available() { [ "${BACKEND}" = openrc ]; }
+service_definition_absent() { return 1; } # Existing-service lifecycle; fresh install has a separate fixture.
 service_state() { record state; printf mock-running; }
 running_singbox_pid() { record running; printf 4242; }
 start_aux_services() { record sidecars.start; fail_at sidecar; }
@@ -377,10 +381,10 @@ printf 'PASS: lifecycle regression (%s scenarios, %s assertions; contexts: if an
       caller_fd="${LOCK_FD}"
     fi
     invoke_install_subject "${context}" install_core
-    if [ -n "${INSTALL_FAILURE}" ]; then assert_status fail; else assert_status ok; fi
+    if [ -n "${INSTALL_FAILURE}" ] && [ "${INSTALL_FAILURE}" != tune ]; then assert_status fail; else assert_status ok; fi
     for step in "${INSTALL_STEPS[@]}"; do
       expected+="${expected:+|}${step}"
-      [ "${step}" != "${INSTALL_FAILURE}" ] || break
+      [ "${step}" != "${INSTALL_FAILURE}" ] || [ "${step}" = tune ] || break
     done
     assert_trace "${expected}"
     if [ "${ownership}" = nested ]; then

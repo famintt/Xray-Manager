@@ -18,34 +18,11 @@ argo_required() {
   argo_nodes_exist
 }
 
-# 无 Argo 节点时回收 cloudflared 二进制；仍有运行中的隧道进程则保留到进程退出，
-# 避免删除正在使用的可执行文件后 systemd/pid 记录混乱。
+# cloudflared 是多个管理器共用的依赖。没有本项目节点/存活进程不能证明
+# 其他管理器不会稍后启动；安装、升级与卸载均不自动回收它。
 cleanup_unused_cloudflared() {
-  local proc_dir exe comm
-  [ -x "${CLOUDFLARED_BIN}" ] || return 0
-  if argo_required; then
-    return 0
-  fi
-  if [ -d /proc ]; then
-    for proc_dir in /proc/[0-9]*; do
-      [ -r "${proc_dir}/comm" ] || continue
-      comm="$(tr -d '\r\n' <"${proc_dir}/comm" 2>/dev/null || true)"
-      [ "${comm}" = "cloudflared" ] || continue
-      exe="$(readlink "${proc_dir}/exe" 2>/dev/null || true)"
-      exe="${exe% (deleted)}"
-      if [ "${exe}" = "${CLOUDFLARED_BIN}" ] || [ "${exe}" = "$(readlink -f -- "${CLOUDFLARED_BIN}" 2>/dev/null || printf '%s' "${CLOUDFLARED_BIN}")" ]; then
-        print_warn "检测到仍在运行的 cloudflared 进程，暂不回收二进制。"
-        return 0
-      fi
-    done
-  elif command_exists pgrep && pgrep -x cloudflared >/dev/null 2>&1; then
-    print_warn "检测到仍在运行的 cloudflared 进程，暂不回收二进制。"
-    return 0
-  fi
-  if rm -f "${CLOUDFLARED_BIN}"; then
-    CLOUDFLARED_VERSION_CACHE=""
-    print_info "未启用 Argo，已移除 cloudflared（约 40MB 磁盘）；需要时会在添加 Argo 节点时自动安装。"
-  fi
+  if [ -e "${CLOUDFLARED_BIN}" ]; then print_info '保留共用 cloudflared，避免影响其他管理器稍后启动隧道。'; fi
+  return 0
 }
 
 parse_trycloudflare_domain() {
@@ -89,31 +66,45 @@ argo_addr_is_fake_ip() {
 }
 
 # 本机解析出至少一个非 fake-IP 地址时才算真实命中。
+argo_clock_seconds() {
+  local uptime ignored
+  if read -r uptime ignored </proc/uptime; then printf '%s' "${uptime%%.*}"
+  else printf '%s' "$SECONDS"; fi
+}
+
 argo_local_resolution_real() {
-  local domain="$1" addr
+  local domain="$1" budget="${2:-2}" addr
+  # A resolver can block for minutes. Without an outer timer skip this fast
+  # path and use curl's own deadline below.
+  command_exists timeout || return 1
   if command_exists getent; then
     while read -r addr _; do
       [ -n "${addr}" ] || continue
       argo_addr_is_fake_ip "${addr}" || return 0
-    done < <(getent ahosts "${domain}" 2>/dev/null)
+    done < <(timeout "$budget" getent ahosts "${domain}" 2>/dev/null)
     return 1
   fi
   if command_exists host; then
     while read -r addr; do
       [ -n "${addr}" ] || continue
       argo_addr_is_fake_ip "${addr}" || return 0
-    done < <(host "${domain}" 2>/dev/null | awk '/has (IPv4|IPv6) address/{print $NF}')
+    done < <(timeout "$budget" host "${domain}" 2>/dev/null | awk '/has (IPv4|IPv6) address/{print $NF}')
     return 1
   fi
   return 1
 }
 
 argo_domain_resolvable() {
-  local domain="$1"
+  local domain="$1" now deadline="${2:-}" budget local_budget
   [ -n "${domain}" ] || return 1
+  now="$(argo_clock_seconds)"
+  [ -n "$deadline" ] || deadline=$((now + 8))
+  budget=$((deadline - now))
+  [ "$budget" -gt 0 ] || return 1
+  local_budget=2; [ "$budget" -ge 2 ] || local_budget=$budget
 
   # 快路径：本机确认真实解析即返回；fake-IP 应答不算（继续走 DoH 核验）。
-  if argo_local_resolution_real "${domain}"; then
+  if argo_local_resolution_real "${domain}" "$local_budget"; then
     return 0
   fi
 
@@ -123,9 +114,12 @@ argo_domain_resolvable() {
   # 语义区分：
   #   DoH 应答"无记录"（确认未发布）           -> 返回失败，调用方重试
   #   DoH 网络不可达（无法核验，如墙内环境）   -> fail-open 放行并告警，
-  #     因为 cloudflared 日志已出现域名即代表边缘注册成功，此时拒绝会让
+  #     调用者已确认 Registered tunnel connection，此时拒绝会让
   #     弱网机器的临时隧道永远写不进域名（v0.2.19 前的故障面）
   if command_exists curl && command_exists jq; then
+    now="$(argo_clock_seconds)"; budget=$((deadline - now))
+    [ "$budget" -gt 0 ] || return 1
+    [ "$budget" -le 6 ] || budget=6
     # A2：2 源 × A/AAAA 四路并发核验（原串行最坏 4×6s→并行 ≈6s），
     # 语义与原实现一致：任一有记录→已发布；有应答但不含记录→未发布；
     # 全部不可达→fail-open（隧道日志已出现域名即放行，弱网不回滚）。
@@ -139,7 +133,7 @@ argo_domain_resolvable() {
     for base_url in "https://1.1.1.1/dns-query?name=${domain}." "https://dns.google/resolve?name=${domain}."; do
       for record_type in A AAAA; do
         (
-          cnt="$(curl -fsS --max-time 6 -H 'accept: application/dns-json' "${base_url}&type=${record_type}" 2>/dev/null | jq -r '[.Answer[]? | select(.type == 1 or .type == 28)] | length' 2>/dev/null || true)"
+          cnt="$(curl -fsS --max-time "$budget" -H 'accept: application/dns-json' "${base_url}&type=${record_type}" 2>/dev/null | jq -r '[.Answer[]? | select(.type == 1 or .type == 28)] | length' 2>/dev/null || true)"
           if [[ "${cnt}" =~ ^[0-9]+$ ]]; then
             printf 'R%s' "${cnt}"
           else
@@ -184,28 +178,40 @@ argo_domain_resolvable() {
 wait_for_trycloudflare_domain_verified() {
   local log_file="$1"
   local timeout="${2:-60}"
-  local retry="${3:-1}"
+  # Third argument is retained for callers from older releases. A retry count
+  # must not shorten or reset the overall domain + edge + DNS deadline.
   local pid="${4:-}"
-  local domain attempt
-
-  for attempt in 0 1 2; do
-    [ "${attempt}" -le "${retry}" ] || break
-    domain="$(wait_for_trycloudflare_domain "${log_file}" "${timeout}" 2 "${pid}" || true)"
-    [ -n "${domain}" ] || continue
-    # NAT/弱网环境可跳过 DoH 发布核验（日志已出现域名即认为注册成功），
-    # 避免个别 DNS 环境卡住安装流程。
-    if [ "${XM_ARGO_SKIP_DNS_VERIFY:-0}" = "1" ]; then
-      printf '%s' "${domain}"
-      return 0
+  local domain='' now deadline remaining delay phase='域名分配' attempts=0 warned=0
+  [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || return 2
+  now="$(argo_clock_seconds)"; deadline=$((now + timeout))
+  while :; do
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+      print_warn "cloudflared 进程已退出（等待阶段：$phase）。"; return 1
     fi
-    if argo_domain_resolvable "${domain}"; then
-      printf '%s' "${domain}"
-      return 0
+    now="$(argo_clock_seconds)"; remaining=$((deadline - now))
+    [ "$remaining" -gt 0 ] || break
+    domain="$(parse_trycloudflare_domain "$log_file" || true)"
+    delay=1
+    if [ -n "$domain" ]; then
+      phase='边缘连接注册'
+      if grep -qF 'Registered tunnel connection' "$log_file" 2>/dev/null; then
+        phase='DNS 发布'; attempts=$((attempts + 1))
+        if [ "${XM_ARGO_SKIP_DNS_VERIFY:-0}" = 1 ] || argo_domain_resolvable "$domain" "$deadline"; then
+          printf '%s' "$domain"; return 0
+        fi
+        if [ "$warned" = 0 ]; then
+          print_warn "临时域名 $domain 已注册边缘连接，DNS 尚未发布；在总计 $timeout 秒期限内继续核验。"
+          warned=1
+        fi
+        delay=2
+      fi
     fi
-    print_warn "临时域名 ${domain} 尚未进入公共 DNS，等待发布后重试..."
-    sleep 5
+    now="$(argo_clock_seconds)"; remaining=$((deadline - now))
+    [ "$remaining" -gt 0 ] || break
+    [ "$delay" -le "$remaining" ] || delay=$remaining
+    sleep "$delay"
   done
-
+  print_warn "Argo 就绪等待超时（总期限 ${timeout}s，阶段：$phase，DNS 核验 ${attempts} 次）。"
   return 1
 }
 
@@ -365,16 +371,25 @@ cloudflared_cached_digest() {
 
 # 记录摘要（同一 version+arch 覆盖，其他行保留）。
 cloudflared_record_digest() {
-  local version="$1" arch="$2" digest="$3" file tmp
-  file="$(cloudflared_pin_cache_file)"
-  mkdir -p "$(dirname "$file")" 2>/dev/null || return 1
-  tmp="$(mktemp)" || return 1
+  local version="$1" arch="$2" digest="$3" file tmp directory
+  [[ "$version" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ ]] || return 1
+  case "$arch" in amd64|arm64|armv7|armv6) ;; *) return 1 ;; esac
+  [[ "$digest" =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+  file="$(cloudflared_pin_cache_file)" || return 1
+  [ -n "$file" ] || return 1
+  directory="$(dirname "$file")" || return 1
+  mkdir -p "$directory" || return 1
+  tmp="$(mktemp "$directory/.cloudflared-pin.XXXXXX")" || return 1
   if [ -r "$file" ]; then
-    grep -v "^digest $version $arch " "$file" >"$tmp" 2>/dev/null || true
+    if ! awk -v v="$version" -v a="$arch" '!($1 == "digest" && $2 == v && $3 == a)' "$file" >"$tmp"; then
+      rm -f "$tmp"; return 1
+    fi
   fi
-  printf 'digest %s %s %s\n' "$version" "$arch" "$digest" >>"$tmp"
-  chmod 0644 "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$file"
+  if ! printf 'digest %s %s %s\n' "$version" "$arch" "$digest" >>"$tmp" ||
+     ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$file"; then
+    rm -f "$tmp"; return 1
+  fi
+  return 0
 }
 
 cloudflared_installed_version() {
@@ -415,14 +430,14 @@ launch_cloudflared() {
   local mem_limit
   local -a env_prefix=() args=(tunnel --no-autoupdate --protocol http2 --edge-ip-version "$(argo_edge_ip_version)")
   [ -z "${token}" ] || env_prefix+=(TUNNEL_TOKEN="${token}")
-  mem_limit="$(go_mem_limit_value 2>/dev/null || true)"
+  mem_limit="$(go_mem_limit_value argo 2>/dev/null || true)"
   [ -z "${mem_limit}" ] || env_prefix+=(GOMEMLIMIT="${mem_limit}")
   args+=("$@")
-  if [ "${#env_prefix[@]}" -gt 0 ]; then
-    nohup env "${env_prefix[@]}" "${CLOUDFLARED_BIN}" "${args[@]}" >>"${log_file}" 2>&1 </dev/null &
-  else
-    nohup "${CLOUDFLARED_BIN}" "${args[@]}" >>"${log_file}" 2>&1 </dev/null &
-  fi
+  (
+    close_inherited_lock_fd
+    trap '' HUP
+    exec env "${env_prefix[@]}" "${CLOUDFLARED_BIN}" "${args[@]}"
+  ) >>"${log_file}" 2>&1 </dev/null &
   CLOUDFLARED_LAST_PID="$!"
 }
 
@@ -430,13 +445,13 @@ start_argo_node() {
   local tag="$1"
   local mode port token log_file pid_file domain
 
-  [ -x "${CLOUDFLARED_BIN}" ] || install_cloudflared_bin
+  [ -x "${CLOUDFLARED_BIN}" ] || install_cloudflared_bin || return 1
   mode="$(node_value "$tag" "argo_mode")"
   port="$(node_value "$tag" "port")"
   log_file="${BASE_DIR}/logs/${tag}.cloudflared.log"
   pid_file="${BASE_DIR}/runtime/${tag}.pid"
 
-  stop_argo_node "$tag"
+  stop_argo_node "$tag" || return 1
   : >"${log_file}"
   chmod 600 "${log_file}"
 

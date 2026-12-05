@@ -45,7 +45,7 @@ pkg_install() {
 required_commands() {
   # unzip 不是硬性依赖：官方发布包是 .tar.gz，只有上游改用 .zip 时才需要，
   # 在解包处按需检查（Debian 11 等 EOL 系统装不上 unzip，实测会卡住安装）。
-  printf '%s\n' curl tar jq openssl awk sed grep find head mktemp install nohup tr hostname kill rm mv chmod cat cp flock stat sort
+  printf '%s\n' curl tar jq openssl awk sed grep find head mktemp install nohup tr hostname kill rm mv chmod cat cp flock stat sort timeout
   if systemd_available; then
     printf '%s\n' systemctl
   elif openrc_available; then
@@ -71,7 +71,7 @@ ensure_dependencies() {
     elif command_exists dnf || command_exists yum; then
       packages=(ca-certificates curl tar unzip jq openssl procps-ng iproute util-linux findutils grep sed gawk coreutils)
     elif command_exists apk; then
-      packages=(ca-certificates curl tar unzip jq openssl procps iproute2 util-linux findutils grep sed gawk coreutils gcompat)
+      packages=(ca-certificates curl tar unzip jq openssl iproute2-ss util-linux-misc util-linux-login findutils grep sed gawk coreutils)
     elif command_exists pacman; then
       packages=(ca-certificates curl tar unzip jq openssl procps-ng iproute2 util-linux findutils grep sed gawk coreutils)
     elif command_exists zypper; then
@@ -211,9 +211,14 @@ extract_zip() {
 
 # 已装核心是否与固定版本一致（一致则跳过 20MB 重新下载）。
 xray_core_version_matches_pin() {
-  local actual
+  local actual output arch digest receipt="$BASE_DIR/receipts/xray.json"
   [ -x "${XRAY_BIN}" ] || return 1
-  actual="$("${XRAY_BIN}" version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+  arch="$(detect_arch)" && digest="$(sha256_file "$XRAY_BIN")" || return 1
+  jq -e --arg v "$XRAY_VERSION_PLAIN" --arg a "$arch" --arg b "$digest" --arg h "${XRAY_SHA256[$arch]:-}" \
+    '.schema==1 and .component=="xray" and .target_version==$v and .installed_version==$v and .arch==$a and .binary_sha256==$b and .asset_sha256==$h' "$receipt" >/dev/null || return 1
+  output="$(timeout -k 1 10 "${XRAY_BIN}" version 2>/dev/null)" || return 1
+  actual="$(printf '%s\n' "$output" | awk '{for(i=1;i<=NF;i++) if($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/){sub(/^v/,"",$i); print $i; exit}}')" || return 1
   [ -n "${actual}" ] || return 1
   [ "${actual}" = "${XRAY_VERSION_PLAIN}" ]
 }
@@ -245,9 +250,12 @@ install_xray_core() {
   [ -n "${binary}" ] || fatal "安装包中未找到 xray 可执行文件。"
   # 先在候选位置验证可执行性与现有配置，不能先覆盖最后一份可用核心。
   chmod 0755 "$binary" || return 1
-  ensure_binary_runs "$binary" "xray candidate" version || return 1
+  local output actual
+  output="$(timeout -k 1 10 "$binary" version 2>/dev/null)" || { rm -rf "$tmpdir"; return 1; }
+  actual="$(printf '%s\n' "$output" | awk '{for(i=1;i<=NF;i++) if($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/){sub(/^v/,"",$i); print $i; exit}}')" || { rm -rf "$tmpdir"; return 1; }
+  [ "$actual" = "$XRAY_VERSION_PLAIN" ] || { rm -rf "$tmpdir"; print_err 'Xray 候选版本不匹配。'; return 1; }
   if [ -s "$CONFIG_FILE" ]; then
-    "$binary" run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || {
+    timeout -k 1 15 "$binary" run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || {
       print_err "候选 xray 无法加载现有配置，保留旧核心。"; rm -rf "$tmpdir"; return 1;
     }
   fi
@@ -263,18 +271,23 @@ install_xray_core() {
     rm -rf "$tmpdir"; [ -z "$previous" ] || rm -f "$previous"
     return 1
   fi
+  mkdir -p "$BASE_DIR/receipts" && chmod 700 "$BASE_DIR/receipts" || return 1
+  aux_write_receipt "$tmpdir/receipt" xray "$XRAY_VERSION_PLAIN" "$arch" "$expected" "$(sha256_file "$XRAY_BIN")" runtime &&
+    install_atomic "$tmpdir/receipt" "$BASE_DIR/receipts/xray.json" 0600 || return 1
   [ -z "$previous" ] || rm -f "$previous"
   rm -rf "${tmpdir}"
   print_ok "xray 已安装到 ${XRAY_BIN}"
 }
 
 cloudflared_runtime_version_ok() {
-  local file="$1"
-  local expected="$2"
-  local actual
-  chmod 0755 "${file}" 2>/dev/null || return 1
-  actual="$("${file}" version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-  [ "${actual}" = "${expected}" ]
+  local file="$1" expected="$2" actual seconds="${CLOUDFLARED_PROBE_TIMEOUT:-10}"
+  [[ "$seconds" =~ ^[1-9][0-9]?$ ]] && [ "$seconds" -le 60 ] || return 1
+  command -v timeout >/dev/null 2>&1 || { print_err "缺少 timeout，拒绝无界执行候选。"; return 1; }
+  chmod 0755 "$file" 2>/dev/null || return 1
+  local output
+  output="$(timeout -s KILL "$seconds" "$file" version 2>/dev/null)" || return 1
+  actual="$(printf '%s\n' "$output" | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -n 1)"
+  [ "$actual" = "$expected" ]
 }
 
 # 尝试安装单个 cloudflared 版本；失败只返回 1，由调用方决定回退，绝不中途退出。
@@ -284,6 +297,15 @@ install_cloudflared_candidate() {
   local verify_mode="$3"
   local asset="$4"
   local tmpfile arch digest
+  case "$verify_mode" in
+    pin|latest|sha256)
+      [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || return 1 ;;
+    tofu)
+      [ "${CLOUDFLARED_ALLOW_TOFU:-0}" = 1 ] || { print_warn "未明确允许 TOFU，拒绝下载未知摘要。"; return 1; } ;;
+    *) print_warn "未知校验模式，拒绝下载。"; return 1 ;;
+  esac
+  [[ "$version" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ ]] || return 1
+  case "$asset" in cloudflared-linux-amd64|cloudflared-linux-arm64|cloudflared-linux-armhf|cloudflared-linux-arm) ;; *) return 1 ;; esac
   local -a urls=()
 
   urls+=("https://github.com/cloudflare/cloudflared/releases/download/${version}/${asset}")
@@ -296,37 +318,28 @@ install_cloudflared_candidate() {
     print_warn "下载 cloudflared ${version} 失败（已尝试 ${#urls[@]} 个源）。"
     return 1
   fi
-  case "${verify_mode}" in
-    pin|latest|sha256) ;;
-    tofu) [ "${CLOUDFLARED_ALLOW_TOFU:-1}" = 1 ] || { print_warn "cloudflared 新版本尚无可信摘要，且 CLOUDFLARED_ALLOW_TOFU=0。"; return 1; } ;;
-    *) rm -f "${tmpfile}"; print_warn "cloudflared 未知校验模式 ${verify_mode}，拒绝安装。"; return 1 ;;
-  esac
-  if [ "${verify_mode}" = "sha256" ] || [ "${verify_mode}" = "pin" ] || [ "${verify_mode}" = "latest" ]; then
-    if ! sha256_matches "${tmpfile}" "${expected}"; then
-      rm -f "${tmpfile}"
-      print_warn "cloudflared ${version} SHA256 校验失败，已丢弃该文件。"
-      return 1
-    fi
-  elif [ "${verify_mode}" = "tofu" ]; then
-    digest="$(sha256_file "${tmpfile}" 2>/dev/null || true)"
-    if ! printf '%s' "${digest}" | grep -Eq '^[a-fA-F0-9]{64}$'; then
-      rm -f "${tmpfile}"
-      print_warn "无法计算 cloudflared ${version} 的 SHA256，已丢弃该文件。"
-      return 1
-    fi
-    if ! cloudflared_runtime_version_ok "${tmpfile}" "${version}"; then
-      rm -f "${tmpfile}"
-      print_warn "cloudflared ${version} 运行时版本校验失败。"
-      return 1
-    fi
-  elif ! cloudflared_runtime_version_ok "${tmpfile}" "${version}"; then
-    rm -f "${tmpfile}"
-    print_warn "cloudflared ${version} 运行时版本校验失败。"
+  if [ "$verify_mode" = tofu ]; then
+    digest="$(sha256_file "$tmpfile")" || { rm -f "$tmpfile"; return 1; }
+    [[ "$digest" =~ ^[a-fA-F0-9]{64}$ ]] || { rm -f "$tmpfile"; return 1; }
+  elif ! sha256_matches "$tmpfile" "$expected"; then
+    rm -f "$tmpfile"
+    print_warn "cloudflared $version SHA256 校验失败。"
     return 1
-  else
-    rm -f "${tmpfile}"
-    print_warn "cloudflared 校验模式 ${verify_mode} 不受支持，拒绝安装。"
+  fi
+  # 摘要先于任何执行；所有模式均须在原子发布前通过限时运行和版本等值校验。
+  if ! cloudflared_runtime_version_ok "$tmpfile" "$version"; then
+    rm -f "$tmpfile"
+    print_warn "候选运行/版本校验失败，保留旧 cloudflared。"
     return 1
+  fi
+  # 这是版本/架构观察值，发布失败仍可保留；不能称为实装回执。
+  if [ "$verify_mode" = tofu ]; then
+    if ! arch="$(detect_arch)" || ! cloudflared_record_digest "$version" "$arch" "$(printf '%s' "$digest" | tr 'A-F' 'a-f')"; then
+      rm -f "$tmpfile"
+      print_warn "TOFU 观察摘要持久化失败，保留旧二进制。"
+      return 1
+    fi
+    print_warn "已记录 cloudflared $version 的观察摘要。"
   fi
   if ! install_atomic "${tmpfile}" "${CLOUDFLARED_BIN}" 0755; then
     rm -f "${tmpfile}"
@@ -334,14 +347,6 @@ install_cloudflared_candidate() {
     return 1
   fi
   rm -f "${tmpfile}"
-  if ! ensure_binary_runs "${CLOUDFLARED_BIN}" "cloudflared" version; then
-    return 1
-  fi
-  if [ "${verify_mode}" = "tofu" ]; then
-    arch="$(detect_arch)" && cloudflared_record_digest "${version}" "${arch}" "$(printf '%s' "${digest}" | tr 'A-F' 'a-f')" \
-      || print_warn "无法写入 cloudflared 摘要缓存（已安装，但下次仍按 TOFU 处理）。"
-    print_warn "已记录 cloudflared ${version} 的 SHA256：$(printf '%s' "${digest}" | tr 'A-F' 'a-f')"
-  fi
   print_ok "cloudflared 已安装到 ${CLOUDFLARED_BIN}（${version}，校验：${verify_mode}）"
   return 0
 }
@@ -354,10 +359,11 @@ cloudflared_resolve_target() {
   version="${CLOUDFLARED_VERSION:-${CLOUDFLARED_FALLBACK_VERSION:-}}"
   expected="${CLOUDFLARED_SHA256_OVERRIDE:-}"
   [ -n "$expected" ] || expected="${CLOUDFLARED_SHA256[$arch]:-}"
-  if [ "${CLOUDFLARED_CHANNEL:-pin}" != "latest" ]; then
-    printf '%s|%s|pin\n' "$version" "$expected"
-    return 0
-  fi
+  case "${CLOUDFLARED_CHANNEL:-pin}" in
+    pin) printf '%s|%s|pin\n' "$version" "$expected"; return 0 ;;
+    latest) ;;
+    *) print_err "未知 cloudflared 通道。"; return 1 ;;
+  esac
   latest="$(cloudflared_latest_tag 2>/dev/null || true)"
   if [ -z "$latest" ]; then
     print_warn "无法获取 cloudflared 最新版本（网络或 git 不可用），使用固定版本 ${version}。"
@@ -373,15 +379,21 @@ cloudflared_resolve_target() {
     printf '%s|%s|latest\n' "$latest" "$cached"
     return 0
   fi
-  printf '%s|%s|tofu\n' "$latest" ""
+  if [ "${CLOUDFLARED_ALLOW_TOFU:-0}" = 1 ]; then
+    printf '%s|%s|tofu\n' "$latest" ""
+  else
+    print_warn "最新版本无可信摘要，回退固定版本 $version。"
+    printf '%s|%s|pin\n' "$version" "$expected"
+  fi
 }
 
 install_cloudflared_bin() {
-  local arch asset version expected mode
+  local arch asset version expected mode resolved
   arch="$(detect_arch)" || return 1
   asset="${CLOUDFLARED_ASSET[$arch]:-}"
   [ -n "$asset" ] || return 1
-  IFS='|' read -r version expected mode < <(cloudflared_resolve_target "$arch" "$asset")
+  resolved="$(cloudflared_resolve_target "$arch" "$asset")" || return 1
+  IFS='|' read -r version expected mode <<<"$resolved"
   [ -n "$mode" ] || { print_err "cloudflared 通道解析缺少模式字段（内部错误）。"; return 1; }
   [[ "$version" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ ]] || return 1
   case "$mode" in
@@ -398,12 +410,20 @@ install_cloudflared_bin() {
 }
 
 install_core() {
-  local took_install_lock=0 install_status=0
+  local took_install_lock=0 install_status=0 transaction_started=0
   if ! lock_owned_by_self; then
     acquire_lock || return 1
     took_install_lock=1
   fi
-  install_core_locked || install_status=$?
+  if declare -F core_transaction_begin >/dev/null; then
+    if ensure_dependencies && core_transaction_begin; then transaction_started=1
+    else install_status=1; fi
+  fi
+  if [ "$install_status" = 0 ]; then install_core_locked || install_status=$?; fi
+  if [ "$transaction_started" = 1 ]; then
+    if [ "$install_status" = 0 ]; then core_transaction_commit || install_status=1; fi
+    if [ "$install_status" != 0 ]; then core_transaction_restore || print_err '核心部署失败且恢复未完成。'; fi
+  fi
   [ "$took_install_lock" = 0 ] || release_lock || install_status=1
   return "$install_status"
 }
@@ -574,7 +594,7 @@ OPENRC_SERVICE_FILE|/etc/init.d/xray-manager|root
 SBM_UNINSTALL_TABLE
   [ -d "$BASE_DIR" ] || return 1
   [ -d "$LIB_DIR" ] || return 1
-  for entry in '/usr/local/etc/xray-manager /usr/local/lib/xray-manager /var/lib/xray-manager/data'; do
+  for entry in '/usr/local/etc/xray-manager' '/usr/local/lib/xray-manager' '/var/lib/xray-manager/data'; do
     uninstall_no_mounts "$entry" || return 1
   done
   for name in SYSTEMD_SERVICE_FILE SYSTEMD_WATCHDOG_SERVICE_FILE SYSTEMD_WATCHDOG_TIMER_FILE; do
@@ -584,62 +604,6 @@ SBM_UNINSTALL_TABLE
 }
 
 uninstall_project() {
-  local tag
-  if ! confirm_yes "这将卸载 ${PROJECT_NAME}，是否继续？"; then
-    print_info "已取消卸载。"
-    return 1
-  fi
-
-  if ! uninstall_preflight; then
-    print_err "卸载前置校验未通过：安装路径与预期不一致（被改写、被符号链接顶替、落在挂载点上，或服务单元被覆盖）。已拒绝删除，请人工核对后再操作。"
-    return 1
-  fi
-
-  acquire_lock
-  if ! restore_network_tune; then
-    print_err "调优还原有冲突，保留快照并取消卸载；请先处理外部修改。"
-    release_lock
-    return 1
-  fi
-  while IFS= read -r tag; do
-    [ -n "${tag}" ] || continue
-    stop_argo_node "${tag}"
-  done < <(iter_node_tags)
-
-  local stop_failed=0
-  stop_service || stop_failed=1
-  sub_stop || stop_failed=1
-  if [ "$stop_failed" -ne 0 ]; then
-    print_err "停止 Xray/订阅失败，已保留安装文件，未执行删除。"
-    release_lock
-    return 1
-  fi
-
-  if systemd_available; then
-    systemctl disable --now "${WATCHDOG_TIMER_NAME}" >/dev/null 2>&1 || true
-    systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
-    rm -f "${SYSTEMD_SERVICE_FILE}" "${SYSTEMD_WATCHDOG_SERVICE_FILE}" "${SYSTEMD_WATCHDOG_TIMER_FILE}"
-    systemctl daemon-reload || true
-  elif openrc_available; then
-    rc-update del "${SERVICE_NAME}" default >/dev/null 2>&1 || true
-    rm -f "${OPENRC_SERVICE_FILE}"
-  fi
-
-  if command_exists crontab; then
-    (crontab -l 2>/dev/null | grep -Fv "${WATCHDOG_TARGET}" | grep -Fv "no crontab for" || true) | crontab -
-  fi
-
-  # XR-14：只清本实例资源。原先还会 pkill -x darkhttpd（会杀掉同机其他实例的
-  # 订阅服务），漏删 sidecar 与网络调优文件（重装后残留旧二进制/旧 sysctl）。
-  rm -rf "${BASE_DIR}" "${LIB_DIR}" "${INSTALL_BIN}" "${XRAY_BIN}"
-  # 数据面暂存目录（配置/证书副本）与二进制一起清掉，避免残留凭据
-  rm -rf "${DATA_PLANE_DIR:-/var/lib/xray-manager/data}"
-  rm -f "${TUIC_BIN}" "${HYSTERIA_BIN}" 2>/dev/null || true
-  print_info "保留没有本版本快照所有权的历史 sysctl/modules-load 配置。"
-  rm -f "${MTP_BIN:-/usr/local/bin/mtp}" 2>/dev/null || true
-  print_info "保留 cloudflared（可能被其他项目共用）。"
-  # 锁从外置目录持有：先删本项目目录再解锁，避免删到一半被新进程拿到锁
-  release_lock
-  print_ok "项目已卸载。"
-  return 0
+  if ! confirm_yes "这将卸载 ${PROJECT_NAME}，是否继续？"; then print_info '已取消卸载。'; return 1; fi
+  uninstall_transaction
 }

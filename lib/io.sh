@@ -3,21 +3,37 @@ set -eEuo pipefail
 
 umask 077
 
+download_clock() {
+  local uptime rest
+  if read -r uptime rest </proc/uptime 2>/dev/null; then printf '%s' "${uptime%%.*}"
+  else date +%s; fi
+}
+
+# One budget covers every tool and mirror. timeout also bounds wget's sequence
+# of reads, which --timeout alone does not limit. No nested tool retries.
 download_file() {
-  local url="$1"
-  local out="$2"
-  # curl 失败自动换 wget 再试：弱网/单工具缺失时仍可交付。
-  # --max-time 防止半开连接把安装/更新永久挂住（弱网下比无限等待更重要）。
-  if command_exists curl; then
-    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 300 "$url" -o "$out" && return 0
-  fi
-  if command_exists wget; then
-    wget -qO "$out" --tries=3 --timeout=60 "$url" && return 0
-  fi
-  if command_exists curl || command_exists wget; then
-    return 1
-  fi
-  fatal "需要安装 curl 或 wget。"
+  local url="$1" out="$2" deadline="${3:-}" now remaining tool attempt
+  local budget="${XM_DOWNLOAD_TIMEOUT:-300}"
+  [[ "$budget" =~ ^[1-9][0-9]*$ ]] || return 2
+  now="$(download_clock)" || return 1
+  [ -n "$deadline" ] || deadline=$((now + budget))
+  [[ "$deadline" =~ ^[0-9]+$ ]] || return 2
+  for attempt in 1 2; do
+    for tool in curl wget; do
+      command_exists "$tool" || continue
+      now="$(download_clock)" || return 1
+      remaining=$((deadline - now))
+      [ "$remaining" -gt 0 ] || return 124
+      case "$tool" in
+        curl) curl -fsSL --connect-timeout "$((remaining < 10 ? remaining : 10))" --max-time "$remaining" --retry 0 "$url" -o "$out" && return 0 ;;
+        wget)
+          # Without an outer timer wget cannot promise an operation deadline.
+          command_exists timeout || continue
+          timeout -s TERM -k 1 "$remaining" wget -qO "$out" --tries=1 --timeout="$remaining" "$url" && return 0 ;;
+      esac
+    done
+  done
+  return 1
 }
 
 # 原子替换文件：先写到目标目录内的临时文件，再 rename。
@@ -44,12 +60,17 @@ install_atomic() {
 download_file_multi() {
   local out="$1"
   shift
-  local url
+  local url now deadline budget="${XM_DOWNLOAD_TIMEOUT:-300}"
+  [[ "$budget" =~ ^[1-9][0-9]*$ ]] || return 2
+  now="$(download_clock)" || return 1
+  deadline=$((now + budget))
   for url in "$@"; do
     [ -n "${url}" ] || continue
-    if download_file "${url}" "${out}"; then
+    if download_file "${url}" "${out}" "$deadline"; then
       return 0
     fi
+    now="$(download_clock)" || return 1
+    [ "$now" -lt "$deadline" ] || return 124
   done
   return 1
 }

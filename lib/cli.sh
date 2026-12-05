@@ -7,6 +7,10 @@ umask 077
 main() {
   local action="${1:-}"
   case "${action}" in
+  _run-core)
+    require_root
+    XM_BIND_LOW_PORT=1 run_data_plane "$XRAY_BIN" run -c "$DATA_PLANE_DIR/xray.json"
+    ;;
   "")
     require_root
     ensure_menu_tty

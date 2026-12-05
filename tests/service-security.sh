@@ -265,6 +265,8 @@ xm_load_all() {
   go_mem_limit_value() { :; }
   need_tuic() { [ -f "$TUIC_CONFIG_FILE" ]; }
   need_hysteria() { [ -f "$HYSTERIA_CONFIG_FILE" ]; }
+  ensure_tuic_core() { :; }
+  ensure_hysteria_core() { :; }
   start_tuic_service() {
     start_aux_one TUIC "$TUIC_BIN" "$TUIC_CONFIG_FILE" "$TUIC_PID_FILE" "$LOG_DIR/tuic.log" json "$TEST_ROOT/udp-fixture.py" __CONFIG__
   }
@@ -292,8 +294,12 @@ if command_exists systemctl && [ -d /run/systemd/system ] && systemctl show-envi
   SYSTEMD_SERVICE_FILE="$T/generated/$SERVICE_NAME.service"
   SYSTEMD_WATCHDOG_SERVICE_FILE="$T/generated/$WATCHDOG_SERVICE_NAME.service"
   SYSTEMD_WATCHDOG_TIMER_FILE="$T/generated/$WATCHDOG_TIMER_NAME"
+  [ "$(service_state)" = 未安装 ] || fail 'real absent systemd unit not recognized'
+  service_definition_absent || fail 'real LoadState=not-found not accepted'
+  pass 'real systemd missing unit is positively identified for fresh deployment'
   XRAY_BIN=/usr/bin/true
   CONFIG_FILE="$BASE_DIR/no-main-config"
+  printf '{"inbounds":[]}\n' >"$CONFIG_FILE"
   (
     systemctl() { :; }
     go_mem_limit_value() { :; }
@@ -302,11 +308,12 @@ if command_exists systemctl && [ -d /run/systemd/system ] && systemctl show-envi
     TUIC_CONFIG_FILE="$BASE_DIR/absent-tuic.json"
     HYSTERIA_CONFIG_FILE="$BASE_DIR/absent-hysteria.yaml"
     DATA_PLANE_DIR="$T/absent-state/data"
-    ensure_data_plane_user() { fail 'Xray-only generation required sidecar user tools'; }
     create_systemd_units
-    [ ! -e "$DATA_PLANE_DIR" ] || fail 'Xray-only generation created sidecar storage'
+    [ -f "$DATA_PLANE_DIR/xray.json" ] || fail 'main core configuration was not staged'
+    grep -Fxq "User=$DATA_PLANE_USER" "$SYSTEMD_SERVICE_FILE" || fail 'main core user missing'
+    [ "$(stat -c '%U:%G:%a' "$DATA_PLANE_DIR/xray.json")" = "root:$DATA_PLANE_GROUP:640" ] || fail 'main staged permissions'
   )
-  pass 'Xray-only unit generation keeps optional sidecar accounts and directories lazy'
+  pass 'Xray-only unit generation stages root-owned main config and drops to the data user'
   (
     systemctl() { :; } # Generation only: never enable a real service/timer.
     go_mem_limit_value() { :; }

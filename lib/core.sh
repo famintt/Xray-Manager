@@ -25,64 +25,26 @@ aux_arch() {
 }
 
 install_tuic_core() {
-  local arch asset expected tmp
-  [ -x "${TUIC_BIN}" ] && return 0
+  local arch asset expected
   arch="$(aux_arch)" || return 1
-  asset="${TUIC_ASSET[$arch]:-}"
-  expected="${TUIC_SHA256[$arch]:-}"
-  [ -n "${asset}" ] || { print_err "未配置 ${arch} 的 tuic-server 资产。"; return 1; }
-  [ -n "${expected}" ] || { print_err "未配置 ${arch} 的 tuic-server 校验值。"; return 1; }
-  tmp="$(mktemp)" || return 1
-  print_info "正在安装官方 tuic-server ${TUIC_VERSION} (${arch})"
-  local -a urls=("https://github.com/tuic-protocol/tuic/releases/download/${TUIC_VERSION}/${asset}")
-  [ -n "${TUIC_MIRROR_BASE:-}" ] && urls+=("${TUIC_MIRROR_BASE}/${asset}")
-  if ! download_file_multi "${tmp}" "${urls[@]}"; then
-    rm -f "${tmp}"
-    print_err "下载 tuic-server 失败（已尝试 ${#urls[@]} 个源）。"
-    return 1
-  fi
-  if ! sha256_matches "${tmp}" "${expected}" || ! install_atomic "${tmp}" "${TUIC_BIN}"; then
-    rm -f "${tmp}"
-    print_err "tuic-server 校验或安装失败。"
-    return 1
-  fi
-  rm -f "${tmp}"
-  print_ok "tuic-server 已安装到 ${TUIC_BIN}"
+  asset="${TUIC_ASSET[$arch]:-}"; expected="${TUIC_SHA256[$arch]:-}"
+  converge_aux_core tuic "$TUIC_BIN" "$TUIC_VERSION" "$arch" "$asset" "$expected"     "https://github.com/tuic-protocol/tuic/releases/download/${TUIC_VERSION}/${asset}" "${TUIC_MIRROR_BASE:-}"
 }
 
 install_hysteria_core() {
-  local arch asset expected tmp
-  [ -x "${HYSTERIA_BIN}" ] && return 0
+  local arch asset expected
   arch="$(aux_arch)" || return 1
-  asset="${HYSTERIA_ASSET[$arch]:-}"
-  expected="${HYSTERIA_SHA256[$arch]:-}"
-  [ -n "${asset}" ] || { print_err "未配置 ${arch} 的 hysteria 资产。"; return 1; }
-  [ -n "${expected}" ] || { print_err "未配置 ${arch} 的 hysteria 校验值。"; return 1; }
-  tmp="$(mktemp)" || return 1
-  print_info "正在安装官方 hysteria ${HYSTERIA_VERSION} (${arch})"
-  local -a urls=("https://github.com/HyNetworks/hysteria/releases/download/${HYSTERIA_VERSION//\//%2F}/${asset}")
-  [ -n "${HYSTERIA_MIRROR_BASE:-}" ] && urls+=("${HYSTERIA_MIRROR_BASE}/${asset}")
-  if ! download_file_multi "${tmp}" "${urls[@]}"; then
-    rm -f "${tmp}"
-    print_err "下载 hysteria 失败（已尝试 ${#urls[@]} 个源）。"
-    return 1
-  fi
-  if ! sha256_matches "${tmp}" "${expected}" ||
-     ! chmod 700 "${tmp}" ||
-     ! ensure_binary_runs "${tmp}" "hysteria" version ||
-     ! install_atomic "${tmp}" "${HYSTERIA_BIN}"; then
-    rm -f "${tmp}"
-    print_err "hysteria 校验或安装失败。"
-    return 1
-  fi
-  rm -f "${tmp}"
-  print_ok "hysteria 已安装到 ${HYSTERIA_BIN}"
+  asset="${HYSTERIA_ASSET[$arch]:-}"; expected="${HYSTERIA_SHA256[$arch]:-}"
+  converge_aux_core hysteria "$HYSTERIA_BIN" "$HYSTERIA_VERSION" "$arch" "$asset" "$expected"     "https://github.com/HyNetworks/hysteria/releases/download/${HYSTERIA_VERSION//\//%2F}/${asset}" "${HYSTERIA_MIRROR_BASE:-}"
 }
 
-ensure_tuic_core() { [ -x "${TUIC_BIN}" ] || install_tuic_core; }
-ensure_hysteria_core() { [ -x "${HYSTERIA_BIN}" ] || install_hysteria_core; }
+ensure_tuic_core() { install_tuic_core; }
+ensure_hysteria_core() { install_hysteria_core; }
 
 ensure_aux_cores_for_env() {
+  if [ -n "$(env_var "argo")" ]; then
+    install_cloudflared_bin || return 1
+  fi
   if [ -n "$(env_var "tupt")" ]; then
     ensure_tuic_core || return 1
   fi
@@ -239,7 +201,7 @@ start_aux_one() {
   kill_pid_file "$pid_file" "$binary" || return 1
   rotate_log_file "$log_file" || true
   if [ "$port" -lt 1024 ]; then low_port=1; fi
-  mem_limit="$(go_mem_limit_value)" || return 1
+  mem_limit="$(go_mem_limit_value hysteria)" || return 1
   (
     trap '' HUP
     close_inherited_lock_fd

@@ -34,9 +34,11 @@ menu_add_node() {
 
 print_header() {
   local state count cc
-  clear 2>/dev/null || true
+  [ ! -t 1 ] || clear 2>/dev/null || true
   echo "=============================================="
   echo "${PROJECT_NAME} ${SCRIPT_VERSION}"
+  echo "任务: 添加节点 2 | 诊断 xm doctor | 恢复 xm restore"
+  echo "核心目标: ${XRAY_VERSION_PLAIN:-未知} | 实装: $([ ! -x "$XRAY_BIN" ] || timeout -k 1 3 "$XRAY_BIN" version 2>/dev/null | head -n 1 || printf '未知')"
   if [ -f "${NODES_FILE:-}" ]; then
     state="$(service_state 2>/dev/null || printf '未知')"
     count="$(jq 'length' "${NODES_FILE}" 2>/dev/null || printf '0')"

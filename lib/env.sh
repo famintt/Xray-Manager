@@ -18,7 +18,7 @@ SETTING_FILE="${SETTING_FILE:-${BASE_DIR}/settings.json}"
 CERT_DIR="${CERT_DIR:-${BASE_DIR}/certs}"
 LOG_DIR="${LOG_DIR:-${BASE_DIR}/logs}"
 RUNTIME_DIR="${RUNTIME_DIR:-${BASE_DIR}/runtime}"
-LOCK_FILE="${LOCK_FILE:-${BASE_DIR}/.lock}"
+LOCK_FILE="${LOCK_FILE:-/run/xray-manager/control.lock}"
 LOCK_TIMEOUT="${LOCK_TIMEOUT:-30}"
 LOG_ROTATE_SIZE_MB="${LOG_ROTATE_SIZE_MB:-50}"
 LOG_ROTATE_BACKUPS="${LOG_ROTATE_BACKUPS:-3}"
@@ -53,6 +53,9 @@ COLOR_RED="\033[1;31m"
 COLOR_BLUE="\033[1;34m"
 COLOR_RESET="\033[0m"
 COLOR_NUM_HL="\033[1;92m"
+if [ -n "${NO_COLOR+x}" ] || [ ! -t 1 ] || [ "${TERM:-dumb}" = dumb ]; then
+  COLOR_GREEN=""; COLOR_YELLOW=""; COLOR_RED=""; COLOR_BLUE=""; COLOR_RESET=""; COLOR_NUM_HL=""
+fi
 
 LOCK_HELD=false
 # XR-12：launch_cloudflared 回传最近一次 cloudflared PID（避免用全局 $! 猜）
@@ -77,6 +80,10 @@ xm_release_preload_recovery() {
   [ "${XM_RELEASE_RECOVERING:-0}" != 1 ] || return 0
   local journal="${BASE_DIR}/.release-transaction" path owner mode allowed_uid=0
   [ -e "$journal" ] || [ -L "$journal" ] || return 0
+  if [ "${XM_READ_ONLY_REQUEST:-0}" = 1 ]; then
+    echo "存在待恢复发布事务；只读诊断未执行恢复：$journal" >&2
+    return 1
+  fi
   if [ "${XM_TEST_MODE:-0}" = 1 ]; then allowed_uid="$(id -u)" || return 1; fi
   [ -d "$journal" ] && [ ! -L "$journal" ] &&
     [ -f "$journal/engine.sh" ] && [ ! -L "$journal/engine.sh" ] || {
@@ -108,7 +115,7 @@ xm_release_preload_recovery || return 1
 
 # 模块统一加载：source 顺序即依赖顺序，xm.sh / watchdog.sh / 安装校验共用。
 # 开发态优先读 SOURCE_ROOT（源码目录），否则读安装态 LIB_DIR。
-XM_MODULES=(env io fmt storage settings network cert core render links node-add node-spec node-auto node-cmd argo otter tune service sub sub-report release install menu cli-add cli)
+XM_MODULES=(env io fmt storage settings network cert aux-update core render links node-add node-spec node-auto node-cmd process argo otter tune resources service sub sub-report release core-transaction install uninstall menu cli-add cli)
 
 xm_module_path() {
   local m="$1"
@@ -201,6 +208,10 @@ finish_common_exit() {
       RELEASE_JOURNAL="${BASE_DIR}/.release-transaction"
       [ "$exit_code" -ne 0 ] || exit_code=1
       if release_restore; then rm -rf -- "$RELEASE_JOURNAL"; else rollback_failed=1; fi
+    fi
+    if [ -d "${BASE_DIR}/.core-transaction" ] && declare -F core_transaction_restore >/dev/null; then
+      [ "$exit_code" -ne 0 ] || exit_code=1
+      core_transaction_restore || rollback_failed=1
     fi
     if [ -d "${STATE_TRANSACTION_DIR:-${BASE_DIR}/.state-transaction}" ]; then
       # 未提交却正常退出同样是失败，不把回滚后的 exit 0 显示为成功。
