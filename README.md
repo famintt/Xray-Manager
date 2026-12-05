@@ -1,5 +1,13 @@
 # Xray Manager（xm）
 
+## v1.4.5 审计整改：cloudflared 摘要分支、停止/卸载保护与协议筛选批量化
+
+- `install_cloudflared_candidate` 的 `pin`/`latest` 分支此前跳过摘要校验（只认字面量 `sha256`），现统一强制 64 位摘要；`tofu` 由 `CLOUDFLARED_ALLOW_TOFU` 控制。
+- `stop_service` 的 `systemctl stop` 失败直接判定失败，不再靠 `is-active` 兜底。
+- 卸载聚合 `stop_service` / `sub_stop` 错误，失败即保留文件。
+- `node_tags_by_protocol` 由逐节点 `node_value` 改为单次 `jq`（100 节点从约 101 次 jq 降到 1 次）。
+- 网页命令生成器默认动作改为 `ins`。
+
 ## v1.4.4 cloudflared 跟随最新版时的解析修复
 
 - `cloudflared_resolve_target` 输出改为以 `|` 分隔三段：`版本|摘要|模式`，空摘要不再被 `read` 吞掉导致模式字段错位。

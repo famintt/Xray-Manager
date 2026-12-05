@@ -4,11 +4,9 @@ set -Eeuo pipefail
 umask 077
 
 node_tags_by_protocol() {
-  local proto="$1" tag
-  while IFS= read -r tag; do
-    [ -n "${tag}" ] || continue
-    [ "$(node_value "${tag}" "protocol")" = "${proto}" ] && printf '%s\n' "${tag}"
-  done < <(iter_node_tags)
+  local proto="$1"
+  [ -f "$NODES_FILE" ] || return 0
+  jq -r --arg proto "$1" 'to_entries | sort_by(.key)[] | select(.value.protocol == $proto) | .key' "$NODES_FILE" 2>/dev/null | tr -d '\r'
 }
 
 need_tuic() { [ -n "$(node_tags_by_protocol "tuic-v5")" ]; }

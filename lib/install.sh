@@ -296,7 +296,12 @@ install_cloudflared_candidate() {
     print_warn "下载 cloudflared ${version} 失败（已尝试 ${#urls[@]} 个源）。"
     return 1
   fi
-  if [ "${verify_mode}" = "sha256" ]; then
+  case "${verify_mode}" in
+    pin|latest|sha256) ;;
+    tofu) [ "${CLOUDFLARED_ALLOW_TOFU:-1}" = 1 ] || { print_warn "cloudflared 新版本尚无可信摘要，且 CLOUDFLARED_ALLOW_TOFU=0。"; return 1; } ;;
+    *) rm -f "${tmpfile}"; print_warn "cloudflared 未知校验模式 ${verify_mode}，拒绝安装。"; return 1 ;;
+  esac
+  if [ "${verify_mode}" = "sha256" ] || [ "${verify_mode}" = "pin" ] || [ "${verify_mode}" = "latest" ]; then
     if ! sha256_matches "${tmpfile}" "${expected}"; then
       rm -f "${tmpfile}"
       print_warn "cloudflared ${version} SHA256 校验失败，已丢弃该文件。"
@@ -601,8 +606,14 @@ uninstall_project() {
     stop_argo_node "${tag}"
   done < <(iter_node_tags)
 
-  stop_service || true
-  sub_stop || true
+  local stop_failed=0
+  stop_service || stop_failed=1
+  sub_stop || stop_failed=1
+  if [ "$stop_failed" -ne 0 ]; then
+    print_err "停止 Xray/订阅失败，已保留安装文件，未执行删除。"
+    release_lock
+    return 1
+  fi
 
   if systemd_available; then
     systemctl disable --now "${WATCHDOG_TIMER_NAME}" >/dev/null 2>&1 || true

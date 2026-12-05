@@ -632,9 +632,9 @@ stop_service() {
   fi
   if systemd_available; then
     if ! systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1; then
-      if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
-        status=1
-      fi
+      # 停止失败即失败；is-active 查询失败不能当作“已停止”。
+      print_warn "停止 ${SERVICE_NAME} 失败（systemctl stop 返回非零）。"
+      status=1
     fi
   elif openrc_available; then
     rc-service "${SERVICE_NAME}" stop >/dev/null 2>&1 || status=1
