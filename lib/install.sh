@@ -283,7 +283,7 @@ install_cloudflared_candidate() {
   local expected="$2"
   local verify_mode="$3"
   local asset="$4"
-  local tmpfile
+  local tmpfile arch digest
   local -a urls=()
 
   urls+=("https://github.com/cloudflare/cloudflared/releases/download/${version}/${asset}")
@@ -302,9 +302,25 @@ install_cloudflared_candidate() {
       print_warn "cloudflared ${version} SHA256 校验失败，已丢弃该文件。"
       return 1
     fi
+  elif [ "${verify_mode}" = "tofu" ]; then
+    digest="$(sha256_file "${tmpfile}" 2>/dev/null || true)"
+    if ! printf '%s' "${digest}" | grep -Eq '^[a-fA-F0-9]{64}$'; then
+      rm -f "${tmpfile}"
+      print_warn "无法计算 cloudflared ${version} 的 SHA256，已丢弃该文件。"
+      return 1
+    fi
+    if ! cloudflared_runtime_version_ok "${tmpfile}" "${version}"; then
+      rm -f "${tmpfile}"
+      print_warn "cloudflared ${version} 运行时版本校验失败。"
+      return 1
+    fi
   elif ! cloudflared_runtime_version_ok "${tmpfile}" "${version}"; then
     rm -f "${tmpfile}"
     print_warn "cloudflared ${version} 运行时版本校验失败。"
+    return 1
+  else
+    rm -f "${tmpfile}"
+    print_warn "cloudflared 校验模式 ${verify_mode} 不受支持，拒绝安装。"
     return 1
   fi
   if ! install_atomic "${tmpfile}" "${CLOUDFLARED_BIN}" 0755; then
@@ -315,6 +331,11 @@ install_cloudflared_candidate() {
   rm -f "${tmpfile}"
   if ! ensure_binary_runs "${CLOUDFLARED_BIN}" "cloudflared" version; then
     return 1
+  fi
+  if [ "${verify_mode}" = "tofu" ]; then
+    arch="$(detect_arch)" && cloudflared_record_digest "${version}" "${arch}" "$(printf '%s' "${digest}" | tr 'A-F' 'a-f')" \
+      || print_warn "无法写入 cloudflared 摘要缓存（已安装，但下次仍按 TOFU 处理）。"
+    print_warn "已记录 cloudflared ${version} 的 SHA256：$(printf '%s' "${digest}" | tr 'A-F' 'a-f')"
   fi
   print_ok "cloudflared 已安装到 ${CLOUDFLARED_BIN}（${version}，校验：${verify_mode}）"
   return 0

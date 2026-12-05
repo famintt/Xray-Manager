@@ -50,7 +50,7 @@ REPO_NAME="Xray-Manager"
 PROJECT_VERSION="v1.4.3"
 PACKAGE_NAME="xray-manager-v1.4.3.tar.gz"
 # 发布流程：scripts/build-release-bundle.sh 构建可复现 bundle，其 SHA256 与此处一致
-PACKAGE_SHA256="bb55a907b4b251ffa659f92430a0b94ad757b80f045c173f7cecb69be50d0275"
+PACKAGE_SHA256="ce93dbd69b21702ea993708c82c34d610c350fe75c7f8e242250e433e49762f7"
 PACKAGE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${PROJECT_VERSION}/${PACKAGE_NAME}"
 
 INSTALL_BIN="/usr/local/bin/xm"

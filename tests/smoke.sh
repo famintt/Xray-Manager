@@ -301,6 +301,7 @@ if [ "$(grep -c '\[amd64\]="' "${ROOT}/metadata/upstream.env")" -ge 1 ] \
 if declare -F xray_core_version_matches_pin >/dev/null; then pass "xray 内核版本判定函数存在"; else fail "xray 内核版本判定函数存在"; fi
 if awk '/^install_core_locked\(\)/,/^}/' "${ROOT}/lib/install.sh" | grep -q 'xray_core_version_matches_pin'; then pass "安装流程按固定版本跳过重复下载"; else fail "安装流程按固定版本跳过重复下载"; fi
 if grep -qE "^CLOUDFLARED_CHANNEL=.*latest" "${ROOT}/metadata/upstream.env"; then pass "cloudflared 默认通道为 latest"; else fail "cloudflared 默认通道为 latest"; fi
+if awk "/^install_cloudflared_candidate\(\)/,/^}/" "${ROOT}/lib/install.sh" | grep -q cloudflared_record_digest; then pass "TOFU 分支记录摘要"; else fail "TOFU 分支记录摘要"; fi
 if declare -F cloudflared_resolve_target >/dev/null; then pass "cloudflared 通道解析器存在"; else fail "cloudflared 通道解析器存在"; fi
 _cf_out="$(cloudflared_latest_tag() { printf 2099.2.2; }; CLOUDFLARED_CHANNEL=latest; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
 _cf_a="$(printf '%s' "${_cf_out}" | cut -f1)"; _cf_b="$(printf '%s' "${_cf_out}" | cut -f2)"; _cf_c="$(printf '%s' "${_cf_out}" | cut -f3)"
