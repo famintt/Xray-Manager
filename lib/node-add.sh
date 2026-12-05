@@ -72,7 +72,7 @@ _reality_key() {
   if [ "$kind" = "private" ]; then
     printf '%s\n' "$output" | sed -n 's/^Private[Kk]ey:[[:space:]]*//p; s/^Private key:[[:space:]]*//p' | head -n1
   else
-    printf '%s\n' "$output" | sed -n 's/^Public[Kk]ey:[[:space:]]*//p; s/^Password [Pp]ublic[Kk]ey:[[:space:]]*//p; s/^Password (PublicKey):[[:space:]]*//p; s/^Public key:[[:space:]]*//p' | head -n1
+    printf '%s\n' "$output" | sed -n 's/^Public[Kk]ey:[[:space:]]*//p; s/^Password:[[:space:]]*//p; s/^Password [Pp]ublic[Kk]ey:[[:space:]]*//p; s/^Password (PublicKey):[[:space:]]*//p; s/^Public key:[[:space:]]*//p' | head -n1
   fi
 }
 

@@ -98,7 +98,7 @@ auto_reality_keys() {
   if [ -z "${AUTO_REALITY_PRIVATE:-}" ] || [ -z "${AUTO_REALITY_PUBLIC:-}" ]; then
     key_output="$("${XRAY_BIN}" x25519 2>/dev/null || "${XRAY_BIN}" generate reality-keypair 2>/dev/null || true)"
     AUTO_REALITY_PRIVATE="$(printf '%s\n' "$key_output" | sed -n 's/^Private[Kk]ey:[[:space:]]*//p; s/^Private key:[[:space:]]*//p' | head -n1)"
-    AUTO_REALITY_PUBLIC="$(printf '%s\n' "$key_output" | sed -n 's/^Public[Kk]ey:[[:space:]]*//p; s/^Password [Pp]ublic[Kk]ey:[[:space:]]*//p; s/^Password (PublicKey):[[:space:]]*//p; s/^Public key:[[:space:]]*//p' | head -n1)"
+    AUTO_REALITY_PUBLIC="$(printf '%s\n' "$key_output" | sed -n 's/^Public[Kk]ey:[[:space:]]*//p; s/^Password:[[:space:]]*//p; s/^Password [Pp]ublic[Kk]ey:[[:space:]]*//p; s/^Password (PublicKey):[[:space:]]*//p; s/^Public key:[[:space:]]*//p' | head -n1)"
     [ -n "${AUTO_REALITY_PRIVATE}" ] && [ -n "${AUTO_REALITY_PUBLIC}" ] || return 1
     set_setting "reality_private" "${AUTO_REALITY_PRIVATE}" || return 1
     set_setting "reality_public" "${AUTO_REALITY_PUBLIC}" || return 1

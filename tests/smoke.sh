@@ -284,6 +284,16 @@ if awk '/^start_service\(\)/,/^}/' lib/service.sh | grep -q "otter_sync_all"; th
 
 
 # --- cloudflared 跟随最新版通道 ---
+# --- Xray 25.x 的 x25519 输出是 "Password:"（26.x 是 "Password (PublicKey):"）
+for f in lib/node-auto.sh lib/node-add.sh; do
+  if grep -q 'Password:\[\[:space:\]\]\*' "$f"; then pass "Reality 公钥解析兼容 Password 行 ($f)"; else fail "Reality 公钥解析兼容 Password 行 ($f)"; fi
+done
+_km="$(printf 'PrivateKey: SK\nPassword: PK\nHash32: HH\n')"
+_got="$(printf '%s\n' "$_km" | sed -n 's/^Public[Kk]ey:[[:space:]]*//p; s/^Password:[[:space:]]*//p; s/^Password [Pp]ublic[Kk]ey:[[:space:]]*//p; s/^Password (PublicKey):[[:space:]]*//p; s/^Public key:[[:space:]]*//p' | head -n1)"
+if [ "$_got" = "PK" ]; then pass "25.x 公钥可解析"; else fail "25.x 公钥可解析（得到 $_got）"; fi
+_km2="$(printf 'PrivateKey: SK\nPassword (PublicKey): PK2\n')"
+_got2="$(printf '%s\n' "$_km2" | sed -n 's/^Password (PublicKey):[[:space:]]*//p' | head -n1)"
+if [ "$_got2" = "PK2" ]; then pass "26.x 公钥可解析"; else fail "26.x 公钥可解析"; fi
 # --- Xray 内核固定版本（26.x 的 Reality 用 ML-KEM-768，Go 客户端只做 X25519）---
 if grep -qE '^XRAY_VERSION="v25\.' "${ROOT}/metadata/upstream.env"; then pass "xray 固定在 25.x（兼容 mihomo/sing-box Reality)"; else fail "xray 固定在 25.x"; fi
 if [ "$(grep -c '\[amd64\]="' "${ROOT}/metadata/upstream.env")" -ge 1 ] \
