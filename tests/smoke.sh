@@ -116,6 +116,8 @@ done
 check_eq "XHTTP 默认模式" "$(render_inbound_for_tag p2 | jq -r '.streamSettings.xhttpSettings.mode')" "auto"
 check_eq "XHTTP CDN 模式" "$(render_inbound_for_tag p5 | jq -r '.streamSettings.xhttpSettings.mode')" "auto"
 check_eq "XHTTP Argo 模式" "$(render_inbound_for_tag p8 | jq -r '.streamSettings.xhttpSettings.mode')" "auto"
+check_eq "XHTTP Argo 入站不绑定重启前的临时域名" "$(render_inbound_for_tag p8 | jq -r '.streamSettings.xhttpSettings.host')" ""
+check_eq "XHTTP CDN 入站继续绑定配置的Host" "$(render_inbound_for_tag p5 | jq -r '.streamSettings.xhttpSettings.host')" "origin.example.com"
 check_eq "XHTTP 默认无 sc 参数" "$(render_inbound_for_tag p2 | jq -r '.streamSettings.xhttpSettings | has("scMinPostsIntervalMs")')" "false"
 check_eq "XHTTP 默认无单 POST 上限" "$(render_inbound_for_tag p2 | jq -r '.streamSettings.xhttpSettings | has("scMaxEachPostBytes")')" "false"
 check_eq "XHTTP 默认无缓冲配置" "$(render_inbound_for_tag p2 | jq -r '.streamSettings.xhttpSettings | has("scMaxBufferedPosts")')" "false"

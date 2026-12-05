@@ -441,6 +441,53 @@ launch_cloudflared() {
   CLOUDFLARED_LAST_PID="$!"
 }
 
+# A Quick Tunnel API response can transiently omit its id. Retry only this
+# pre-registration failure, at most three times, under one readiness deadline.
+start_quick_argo_verified() {
+  local log_file="$1" pid_file="$2" port="$3" timeout="${4:-60}"
+  local deadline now remaining attempt=0 domain pid
+  now="$(argo_clock_seconds)"; deadline=$((now + timeout))
+  while :; do
+    now="$(argo_clock_seconds)"; remaining=$((deadline - now))
+    [ "$remaining" -gt 0 ] || return 1
+    attempt=$((attempt + 1))
+    : >"$log_file"
+    launch_cloudflared "$log_file" '' --url "http://127.0.0.1:${port}"
+    pid="$CLOUDFLARED_LAST_PID"
+    write_pid_file "$pid_file" "$pid" || return 1
+    if domain="$(wait_for_trycloudflare_domain_verified "$log_file" "$remaining" 1 "$pid")"; then
+      printf '%s' "$domain"; return 0
+    fi
+    cleanup_argo_pid "$pid_file" || return 1
+    if [ "$attempt" -ge 3 ] || ! grep -qF 'failed to parse quick Tunnel ID' "$log_file"; then return 1; fi
+    now="$(argo_clock_seconds)"; remaining=$((deadline - now))
+    [ "$remaining" -gt 1 ] || return 1
+    cp -- "$log_file" "${log_file}.attempt-${attempt}" || return 1
+    print_warn "临时隧道 API 返回了无效标识，在剩余 ${remaining}s 内重试（${attempt}/3）。"
+    sleep 1
+  done
+}
+
+# A core/config restart need not reallocate an otherwise unchanged Quick Tunnel.
+# Verify the exact owned process, launch target, live executable bytes and the
+# domain that this process registered before reusing its existing endpoint.
+argo_quick_current() {
+  local pid_file="$1" log_file="$2" port="$3" domain="$4" pid live_hash installed_hash arg prev='' target=0
+  [ -n "$domain" ] && [ "$(parse_trycloudflare_domain "$log_file" 2>/dev/null)" = "$domain" ] || return 1
+  grep -qF 'Registered tunnel connection' "$log_file" || return 1
+  pid="$(read_pid_file "$pid_file" 2>/dev/null)" || return 1
+  pid_matches_binary_or_alive "$pid" "$CLOUDFLARED_BIN" || return 1
+  managed_proc_log "$pid" "$log_file" || return 1
+  [ -r "/proc/$pid/cmdline" ] && [ -r "/proc/$pid/exe" ] || return 1
+  while IFS= read -r -d '' arg; do
+    if [ "$prev" = --url ] && [ "$arg" = "http://127.0.0.1:$port" ]; then target=1; fi
+    prev="$arg"
+  done <"/proc/$pid/cmdline"
+  [ "$target" = 1 ] || return 1
+  live_hash="$(sha256_file "/proc/$pid/exe")" && installed_hash="$(sha256_file "$CLOUDFLARED_BIN")" || return 1
+  [ "$live_hash" = "$installed_hash" ]
+}
+
 start_argo_node() {
   local tag="$1"
   local mode port token log_file pid_file domain
@@ -450,6 +497,13 @@ start_argo_node() {
   port="$(node_value "$tag" "port")"
   log_file="${BASE_DIR}/logs/${tag}.cloudflared.log"
   pid_file="${BASE_DIR}/runtime/${tag}.pid"
+  if [ "$mode" != token ]; then
+    domain="$(node_value "$tag" endpoint_domain)"
+    if argo_quick_current "$pid_file" "$log_file" "$port" "$domain"; then
+      print_ok "复用已验证的临时 Argo 隧道（${domain}）。"
+      return 0
+    fi
+  fi
 
   stop_argo_node "$tag" || return 1
   : >"${log_file}"
@@ -479,13 +533,9 @@ start_argo_node() {
     return 0
   fi
 
-  launch_cloudflared "${log_file}" "" --url "http://127.0.0.1:${port}"
-  local _pid="${CLOUDFLARED_LAST_PID}"
-  write_pid_file "${pid_file}" "${_pid}"
-
   # 等待域名出现且确认公共 DNS 已发布（DoH 核验，防"看似成功实则不可解析"）；
-  # 传入 pid：进程假死/提前退出时快速失败，不等满 60s 超时
-  if domain="$(wait_for_trycloudflare_domain_verified "${log_file}" 60 1 "${_pid}")"; then
+  # 分配接口的短暂错误也共享同一个 60s 总期限。
+  if domain="$(start_quick_argo_verified "${log_file}" "${pid_file}" "${port}" 60)"; then
     if ! json_set_field "${NODES_FILE}" "${tag}" "endpoint_domain" "${domain}"; then
       cleanup_argo_pid "${pid_file}"
       return 1

@@ -267,7 +267,7 @@ sub_content_hash() {
 
 # 上报到 sub-worker；成功时写入固定订阅链接。
 sub_report() {
-  local base token read_token machine file url header_file response_file status hash links_hash
+  local base token read_token machine file url header_file response_file status hash links_hash expected_hash manual
   base="$(sub_worker_base)" || {
     print_err "订阅地址无效或未获准使用 HTTP（sub_domain；默认要求 HTTPS）。"
     return 1
@@ -310,11 +310,17 @@ sub_report() {
     -X POST -H "@${header_file}" --data-binary "@${file}" \
     "${base}/api/v1/report/${machine}" 2>/dev/null || true)"
   if [ "${status}" != "200" ]; then
-    print_err "订阅上报失败（HTTP ${status:-000}）：$(head -c 300 "${response_file}" 2>/dev/null || true)"
+    print_err "订阅上报失败（HTTP ${status:-000}）；响应正文不写入日志。"
     rm -f "${header_file}" "${response_file}"
     return 1
   fi
 
+  expected_hash="$(tr -d '[:space:]' <"$file" | sha256sum | awk '{print $1}')" || { rm -f "$header_file" "$response_file"; return 1; }
+  if ! jq -es --arg hash "$expected_hash" 'length == 1 and (.[0] | type == "object" and .ok == true and .hash == $hash and (.manual | type == "boolean") and (.changed | type == "boolean") and (if .changed then (.nodes | type == "number" and . >= 0 and . == floor) else ((has("nodes") | not) or (.nodes | type == "number" and . >= 0 and . == floor)) end))' "$response_file" >/dev/null 2>&1; then
+    print_err 'Worker 未确认本次上报内容（成功标志、摘要或节点回执无效）。'
+    rm -f "$header_file" "$response_file"; return 1
+  fi
+  manual="$(jq -r '.manual' "$response_file")" || { rm -f "$header_file" "$response_file"; return 1; }
   hash="$(sub_content_hash "${file}" 2>/dev/null || true)"
   links_hash="$(sub_content_hash "$(sub_links_file)" 2>/dev/null || true)"
   url="${base}/sub/${machine}/$(url_encode "${read_token}")"
@@ -325,7 +331,12 @@ sub_report() {
   set_setting "sub_links_hash" "${links_hash}" || true
   set_setting "sub_machine" "${machine}" || true
   rm -f "${header_file}" "${response_file}"
+  if [ "$manual" = true ]; then
+    print_warn 'Worker 已保存自动上报，但手工覆盖仍生效，客户端会继续读取手工节点。'
+    return 1
+  fi
   print_ok "订阅已上报：${url}"
+  printf '全量原始节点：%s?format=links\nOTTO / Clash（含 Otter、Snell）：%s?format=clash&otter=1&snell=all\n' "$url" "$url"
   return 0
 }
 

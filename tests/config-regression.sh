@@ -176,13 +176,37 @@ curl() {
     case "${arg}" in -o) output="$1"; shift ;; -H) header="$1"; shift ;; esac
   done
   cat "${header#@}" >"${TEST_ROOT}/sent-headers"
-  printf 'ok' >"${output}"
+  if [ -n "${worker_fixture:-}" ]; then printf '%s' "$worker_fixture" >"$output"
+  else jq -n --arg hash "$(tr -d '[:space:]' <"$(sub_file)" | sha256sum | awk '{print $1}')" '{ok:true,changed:true,nodes:1,manual:false,hash:$hash}' >"$output"; fi
   printf 200
 }
 expect_ok 'mocked report succeeds' sub_report
 expect_ok 'write token used only in header' grep -Fx 'Authorization: Bearer WrItE-Token' "${TEST_ROOT}/sent-headers"
 expect_ok 'read token used in URL' grep -F '/ReAd-Token' "$(sub_url_file)"
 expect_fail 'write token absent from URL' grep -F WrItE-Token "$(sub_url_file)"
+worker_fixture='{"ok":false}'
+expect_fail 'HTTP200 without valid receipt rejected' sub_report
+worker_fixture="$(jq -n --arg hash "$(tr -d '[:space:]' <"$(sub_file)" | sha256sum | awk '{print $1}')" '{ok:true,changed:false,manual:false,hash:$hash}')"
+expect_ok 'unchanged Worker receipt may omit nodes' sub_report
+valid_worker_fixture="$worker_fixture"
+receipt_state_before="$(sha256sum "$SETTING_FILE" "$(sub_url_file)")"
+worker_fixture="$valid_worker_fixture
+$valid_worker_fixture"
+expect_fail 'multiple Worker receipt documents rejected' sub_report
+worker_fixture="$(printf '%s' "$valid_worker_fixture" | jq '.hash="wrong"')"
+expect_fail 'receipt must acknowledge exact uploaded payload' sub_report
+worker_fixture="$(printf '%s' "$valid_worker_fixture" | jq '.changed=true')"
+expect_fail 'changed receipt requires node count' sub_report
+worker_fixture="$(printf '%s' "$valid_worker_fixture" | jq '.nodes=-1')"
+expect_fail 'negative receipt node count rejected' sub_report
+worker_fixture="$(printf '%s' "$valid_worker_fixture" | jq '.nodes=1.5')"
+expect_fail 'fractional receipt node count rejected' sub_report
+worker_fixture="$(printf '%s' "$valid_worker_fixture" | jq '.manual="false"')"
+expect_fail 'manual receipt flag must be a boolean' sub_report
+expect_eq "$receipt_state_before" "$(sha256sum "$SETTING_FILE" "$(sub_url_file)")" 'invalid receipts preserve successful local state'
+worker_fixture="$(printf '%s' "$valid_worker_fixture" | jq '.manual=true')"
+expect_fail 'manual override is explicitly reported as incomplete' sub_report
+unset worker_fixture
 printf 'PASS mocked Worker report token separation\n'
 printf 'PASS %s shell configuration checks\n' "${checks}"
 node "${ROOT}/tests/frontend-regression.js"

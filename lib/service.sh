@@ -351,15 +351,18 @@ kill_pid_file() {
 
 # Divide one managed-process pool; floors must never multiply a host limit.
 resource_budget_snapshot() {
-  local kb pct="${XM_GOMEM_LIMIT_PCT:-60}" pool count=0 weight=3 nodes="{}" sub=0
-  kb="$(effective_memory_kb)" || return 1
-  [[ "$pct" =~ ^[1-9][0-9]?$ ]] && [ "$pct" -le 85 ] || return 2
-  [ ! -f "$NODES_FILE" ] || nodes="$(cat "$NODES_FILE")" || return 1
-  count="$(jq '[.[] | select(.protocol=="tuic-v5" or .protocol=="hy2" or .protocol=="otter" or (.protocol|endswith("-argo")))] | length' <<<"$nodes")" || return 1
-  if declare -F sub_enabled >/dev/null && sub_enabled; then sub=2; fi
-  weight=$((weight + count + sub))
-  pool=$((kb * pct / 100 / 1024))
-  printf 'effective_kb=%s\nmanaged_pool_mb=%s\nreserve_mb=%s\nweight=%s\ncore_mb=%s\nsidecar_mb=%s\n'     "$kb" "$pool" "$((kb / 1024 - pool))" "$weight" "$((pool * 3 / weight))" "$((pool / weight))"
+  local RESOURCE_POOL_PCT="${XM_GOMEM_LIMIT_PCT:-60}"
+  resource_budget || return 1
+  printf 'effective_kb=%s
+managed_pool_mb=%s
+reserve_mb=%s
+weight=%s
+core_mb=%s
+sidecar_mb=%s
+core_count=%s
+argo_count=%s
+aux_count=%s
+'     "$((RESOURCE_CAPACITY_MB * 1024))" "$((RESOURCE_CORE_MB * RESOURCE_CORE_COUNT + RESOURCE_WORKER_MB * (RESOURCE_ARGO_COUNT + RESOURCE_AUX_COUNT)))"     "$RESOURCE_RESERVE_MB" "$((4 * RESOURCE_CORE_COUNT + RESOURCE_ARGO_COUNT + RESOURCE_AUX_COUNT + 1))"     "$RESOURCE_CORE_MB" "$RESOURCE_WORKER_MB" "$RESOURCE_CORE_COUNT" "$RESOURCE_ARGO_COUNT" "$RESOURCE_AUX_COUNT"
 }
 
 compute_go_mem_limit_mb() {

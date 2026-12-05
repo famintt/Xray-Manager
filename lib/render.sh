@@ -326,8 +326,10 @@ render_inbound_for_tag() {
       _vless_inbound "$tag" "$name" "$port" "$uuid" "$network" tls "$sni" "$ws_path" "" "" "$certificate_path" "$key_path" "" "cdn" ;;
     vless-ws-argo|vless-xhttp-argo|vless-grpc-argo)
       network="${protocol#vless-}"; network="${network%-argo}"
-      # XHTTP over Argo: Cloudflare 回源会保留 Host，服务端必须与客户端 host 一致。
-      sni="${endpoint_domain:-}"
+      # Quick Tunnel restarts allocate a different Host after this config is
+      # rendered. Do not pin the loopback-only origin to the previous hostname.
+      # The public link still uses the current endpoint for TLS SNI and Host.
+      sni=''
       # XR-09：无 TLS 的 Argo 入站不得对公网裸奔（UUID 认证不足以防扫描/爆破）。
       _vless_inbound "$tag" "$name" "$port" "$uuid" "$network" none "$sni" "$ws_path" "" "" "" "" "" "argo" "127.0.0.1" ;;
     tuic-v5|hy2)
