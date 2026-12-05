@@ -1,5 +1,10 @@
 # Xray Manager（xm）
 
+## v1.4.1 修复：Reality 与 Clash/OTTO 客户端不兼容
+
+`Xray-core 26.x` 的 Reality 服务端使用 **ML-KEM-768** 做认证，而 mihomo / sing-box 等 Go 客户端只做 X25519，握手时报 `REALITY authentication failed`（本机 mihomo 1.19.34 实测 000，Xray 客户端则正常）。内核已固定到 **v25.12.8**，实测 `204 / 1.07s`。同时加装“版本一致就跳过 20MB 重新下载”的判定。
+
+
 面向 `Xray-core` 的一键安装 / 节点管理脚本：安装核心、创建节点、生成分享链接、自动保活和订阅上报一体化。项目代号 `xm`，默认安装到 `/usr/local/bin/xm`。
 
 ## v1.3.6 菜单合并：安装/更新一步到位

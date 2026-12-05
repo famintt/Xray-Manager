@@ -284,6 +284,12 @@ if awk '/^start_service\(\)/,/^}/' lib/service.sh | grep -q "otter_sync_all"; th
 
 
 # --- cloudflared 跟随最新版通道 ---
+# --- Xray 内核固定版本（26.x 的 Reality 用 ML-KEM-768，Go 客户端只做 X25519）---
+if grep -qE '^XRAY_VERSION="v25\.' "${ROOT}/metadata/upstream.env"; then pass "xray 固定在 25.x（兼容 mihomo/sing-box Reality)"; else fail "xray 固定在 25.x"; fi
+if [ "$(grep -c '\[amd64\]="' "${ROOT}/metadata/upstream.env")" -ge 1 ] \
+   && grep -qE '^XRAY_VERSION_PLAIN="25\.' "${ROOT}/metadata/upstream.env"; then pass "xray 版本与摘要表同步"; else fail "xray 版本与摘要表同步"; fi
+if declare -F xray_core_version_matches_pin >/dev/null; then pass "xray 内核版本判定函数存在"; else fail "xray 内核版本判定函数存在"; fi
+if awk '/^install_core_locked\(\)/,/^}/' "${ROOT}/lib/install.sh" | grep -q 'xray_core_version_matches_pin'; then pass "安装流程按固定版本跳过重复下载"; else fail "安装流程按固定版本跳过重复下载"; fi
 if grep -qE "^CLOUDFLARED_CHANNEL=.*latest" "${ROOT}/metadata/upstream.env"; then pass "cloudflared 默认通道为 latest"; else fail "cloudflared 默认通道为 latest"; fi
 if declare -F cloudflared_resolve_target >/dev/null; then pass "cloudflared 通道解析器存在"; else fail "cloudflared 通道解析器存在"; fi
 _cf_out="$(cloudflared_latest_tag() { printf 2099.2.2; }; CLOUDFLARED_CHANNEL=latest; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"

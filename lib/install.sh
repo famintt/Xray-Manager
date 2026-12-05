@@ -209,6 +209,15 @@ extract_zip() {
   fi
 }
 
+# 已装核心是否与固定版本一致（一致则跳过 20MB 重新下载）。
+xray_core_version_matches_pin() {
+  local actual
+  [ -x "${XRAY_BIN}" ] || return 1
+  actual="$("${XRAY_BIN}" version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  [ -n "${actual}" ] || return 1
+  [ "${actual}" = "${XRAY_VERSION_PLAIN}" ]
+}
+
 install_xray_core() {
   local arch asset tmpdir archive binary expected
   local -a urls
@@ -375,7 +384,11 @@ install_core_locked() {
   ensure_dependencies || return 1
   init_storage || return 1
   sync_project_assets_from_source || return 1
-  install_xray_core || return 1
+  if xray_core_version_matches_pin; then
+    print_info "xray 已是固定版本 ${XRAY_VERSION_PLAIN}，跳过重新下载。"
+  else
+    install_xray_core || return 1
+  fi
   ensure_aux_cores_for_nodes || return 1
   if argo_required; then
     install_cloudflared_bin || return 1
