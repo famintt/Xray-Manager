@@ -89,13 +89,18 @@ xhttp_settings_json() {
 # 与 sbm 的 tcp_fast_open/tcp_keep_alive 对齐；BBR 仅在内核实际可用时写入，
 # 避免精简 NAT 内核因不存在的拥塞算法导致 Xray 拒绝启动。
 _xray_sockopt_json() {
+  if [ -n "${_XRAY_SOCKOPT_CACHE:-}" ]; then
+    printf '%s' "${_XRAY_SOCKOPT_CACHE}"
+    return 0
+  fi
   local available
   available="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
   if printf '%s' "${available}" | grep -qw bbr; then
-    printf '%s' '{"tcpFastOpen":true,"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15,"tcpCongestion":"bbr"}'
+    _XRAY_SOCKOPT_CACHE='{"tcpFastOpen":true,"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15,"tcpCongestion":"bbr"}'
   else
-    printf '%s' '{"tcpFastOpen":true,"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}'
+    _XRAY_SOCKOPT_CACHE='{"tcpFastOpen":true,"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}'
   fi
+  printf '%s' "${_XRAY_SOCKOPT_CACHE}"
 }
 
 # ---------------------------------------------------------------------------
@@ -270,7 +275,7 @@ _vless_inbound() {
   # XR-09：Argo 入站只有 cloudflared 回源会连，默认只绑本机回环；
   # 直连/Reality/CDN 走公网口。listen_addr 由调用方按传输决定。
   local listen_addr="${15:-0.0.0.0}"
-  local short_ids_json='[]' alpn_json='["h2","http/1.1"]' stream='{}' client='{}' sockopt_json
+  local short_ids_json='[]' alpn_json='["h2","http/1.1"]' stream='{}' client='{}'
   [ -n "${flow}" ] && client="$(jq -n --arg u "$uuid" --arg n "$name" --arg f "$flow" '{id:$u,name:$n,flow:$f}')" || client="$(jq -n --arg u "$uuid" --arg n "$name" '{id:$u,name:$n}')"
   [ -n "${short_id}" ] && short_ids_json="$(printf '%s' "$short_id" | jq -R 'split(",")|map(select(.!=""))')"
   case "${network}" in
@@ -280,9 +285,7 @@ _vless_inbound() {
     tcp|raw) stream='{"network":"tcp"}' ;;
     *) stream='{"network":"tcp"}' ;;
   esac
-  # TCP 快速打开/长连接：与 sbm 对齐；BBR 只在当前内核可用时写入。
-  sockopt_json="$(_xray_sockopt_json)"
-  stream="$(printf '%s' "$stream" | jq --argjson so "$sockopt_json" '. + {sockopt:$so}')"
+  # sockopt 属于 outbound streamSettings，仅保留在 render_config 的 outbounds[] 中。
   if [ "${security}" = "reality" ]; then
     stream="$(printf '%s' "$stream" | jq --arg sni "$sni" --arg pk "$private_key" --argjson sids "$short_ids_json" '. + {security:"reality",realitySettings:{show:false,dest:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$pk,shortIds:$sids}}')"
   elif [ "${security}" = "tls" ]; then

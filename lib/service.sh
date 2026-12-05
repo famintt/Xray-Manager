@@ -436,11 +436,12 @@ create_systemd_units() {
 Description=Xray Manager
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=${BASE_DIR}
-ExecStartPre=/bin/mkdir -p ${BASE_DIR}/logs ${RUNTIME_DIR}
+ExecStartPre=-/bin/mkdir -p ${BASE_DIR}/logs ${RUNTIME_DIR}
 ExecStartPre=${XRAY_BIN} run -test -c ${CONFIG_FILE}
 ${mem_line}
 ${gogc_line}
@@ -618,15 +619,23 @@ service_state() {
 }
 
 stop_service() {
-  local log_file="${BASE_DIR}/logs/xray.log" reason_file="${BASE_DIR}/logs/stop_reason.log" status=0
+  local log_file="${BASE_DIR}/logs/xray.log" reason_file="${BASE_DIR}/logs/stop_reason.log" prev_file="${BASE_DIR}/logs/stop_reason.prev.log" status=0
   stop_aux_services || status=1
   if [ "${XM_TEST_MODE:-0}" != "1" ]; then otter_stop_all || true; fi
   if [ -s "${log_file}" ]; then
+    if [ -s "${reason_file}" ] && [ ! -L "${reason_file}" ]; then
+      cp -p -- "${reason_file}" "${prev_file}" 2>/dev/null || true
+      chmod 600 "${prev_file}" 2>/dev/null || true
+    fi
     tail -n 50 "${log_file}" >"${reason_file}" 2>/dev/null || true
     chmod 600 "${reason_file}" 2>/dev/null || true
   fi
   if systemd_available; then
-    systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1 || status=1
+    if ! systemctl stop "${SERVICE_NAME}" >/dev/null 2>&1; then
+      if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+        status=1
+      fi
+    fi
   elif openrc_available; then
     rc-service "${SERVICE_NAME}" stop >/dev/null 2>&1 || status=1
     kill_pid_file "${PID_FILE}" "${XRAY_BIN}" || status=1
@@ -695,18 +704,35 @@ reload_service() {
 # 每次探活 1s 超时、间隔 1s）。UDP 节点不在此列（见 verify_data_plane_ready）。
 await_tcp_ports() {
   local host="$1" ports="$2" tries="${3:-${XM_READINESS_RETRIES:-3}}"
-  local attempt port all_ok
+  local attempt port all_ok job
+  local -a port_list=() jobs=()
   [ -n "${ports}" ] || return 0
   [[ "${tries}" =~ ^[1-9][0-9]*$ ]] || tries=3
+  for port in ${ports}; do
+    [[ "${port}" =~ ^[0-9]+$ ]] && port_list+=("${port}")
+  done
+  [ "${#port_list[@]}" -gt 0 ] || return 0
   for ((attempt = 1; attempt <= tries; attempt++)); do
     all_ok=1
-    for port in ${ports}; do
-      [[ "${port}" =~ ^[0-9]+$ ]] || continue
-      if ! probe_tcp_port "${host}" "${port}" 1; then
-        all_ok=0
-        break
-      fi
-    done
+    if [ "${#port_list[@]}" -gt 1 ] && [ "${#port_list[@]}" -le 16 ]; then
+      jobs=()
+      for port in "${port_list[@]}"; do
+        (probe_tcp_port "${host}" "${port}" 1 >/dev/null 2>&1) &
+        jobs+=("$!")
+      done
+      for job in "${jobs[@]}"; do
+        if ! wait "${job}" 2>/dev/null; then
+          all_ok=0
+        fi
+      done
+    else
+      for port in "${port_list[@]}"; do
+        if ! probe_tcp_port "${host}" "${port}" 1; then
+          all_ok=0
+          break
+        fi
+      done
+    fi
     [ "${all_ok}" = 1 ] && return 0
     sleep 1
   done

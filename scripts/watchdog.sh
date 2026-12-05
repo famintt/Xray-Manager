@@ -151,6 +151,11 @@ probe_fail_escalate() {
   fi
   rm -f "${probe_fail_file}"
   print_warn "xray 连续 ${probe_fail} 次数据面探活失败，判定假死，强制重启。"
+  # 保留崩溃前日志快照，避免重启后覆盖故障现场
+  if [ -s "${LOG_DIR}/xray.log" ] && [ ! -L "${LOG_DIR}/xray.log" ] && [ ! -L "${LOG_DIR}/xray.log.prev" ]; then
+    cp -p -- "${LOG_DIR}/xray.log" "${LOG_DIR}/xray.log.prev" 2>/dev/null || true
+    chmod 600 "${LOG_DIR}/xray.log.prev" 2>/dev/null || true
+  fi
   # 1.2：重启前 dump 当前活动连接快照到运行时日志，辅助根因定位
   clash_api_dump_connections || true
   case "${mode}" in

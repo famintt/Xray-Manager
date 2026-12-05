@@ -52,7 +52,7 @@ const context = { document, navigator: { clipboard }, window: {}, location: { re
   localStorage: { getItem() { return null; }, setItem() {} }, URL, Uint8Array, console,
   setTimeout() { return 0; }, clearTimeout() {}, btoa(s) { return Buffer.from(s, 'binary').toString('base64'); }, unescape, encodeURIComponent };
 context.globalThis = context;
-const instrumented = scriptMatch[1].replace(/\}\)\(\);\s*$/, 'globalThis.__xm = {buildSbm, regen, val, qv, normalizeSubBase};\n})();');
+const instrumented = scriptMatch[1].replace(/\}\)\(\);\s*$/, 'globalThis.__xm = {buildSbm, regen, val, qv, normalizeSubBase, parseBashAssignments, applyCommandText, validateForm};\n})();');
 vm.runInNewContext(instrumented, context, { filename: 'interface/index.html' });
 const api = context.__xm;
 check(!!api, 'application initialized and test interface attached');
@@ -117,5 +117,17 @@ check(el('copy').disabled, 'invalid URL disables copy');
 set('sub-domain', 'https://worker.example'); check(!command().startsWith('#') && !el('copy').disabled, 'fixing address restores copy');
 check(api.qv("a'b") === "'a'\\''b'", 'generic single quote escaping stable');
 check(api.val('missing-element') === '', 'missing input remains harmless');
+set('ws-mode', 'cdn'); set('wspt', '2083'); set('ws_cdn_sni', '');
+check(command().startsWith('#'), 'CDN enabled without ws_cdn_sni returns error comment');
+check(el('copy').disabled, 'CDN without ws_cdn_sni disables copy');
+set('ws_cdn_sni', 'sni.example');
+check(!command().startsWith('#') && !el('copy').disabled, 'filling ws_cdn_sni restores runnable command');
+set('ws-mode', ''); command();
+const parsed = api.parseBashAssignments("vlrt=2083 hypt=11443 name='HK O'\\''Reilly' xm ins");
+check(parsed.vlrt === '2083' && parsed.name === "HK O'Reilly", 'command backfill parses quoted assignments');
+check(api.applyCommandText("vlrt=2083 hypt=11443 name='HK' xm ins") >= 3, 'applyCommandText populates fields');
+check(el('vlrt').value === '2083' && el('xm-tail').value === 'ins', 'applyCommandText updates protocol port and tail');
+set('xrpt', '2083'); api.validateForm();
+check(el('port-validation').style.display === '' && /冲突/.test(el('port-validation').textContent), 'duplicate active ports show conflict warning');
 console.log('PASS ' + checks + ' frontend behavior checks (real inline code, mocked DOM; no shell execution)');
 })().catch(error => { console.error(error); process.exitCode = 1; });

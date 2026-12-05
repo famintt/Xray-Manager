@@ -36,13 +36,18 @@ EOF
 
 random_free_port() {
   local p
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  # 复用 port_available（含元数据端口与 TCP+UDP 双查），避免撞上既有节点或 UDP sidecar 监听。
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     p=$(( (RANDOM * 32768 + RANDOM) % 50000 + 10000 ))
-    if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q "[:.]${p} "; then
-      continue
+    if declare -F port_available >/dev/null 2>&1; then
+      if port_available "${p}"; then
+        printf '%s' "${p}"
+        return 0
+      fi
+    elif ! command -v ss >/dev/null 2>&1 || ! ss -ltnuH 2>/dev/null | grep -q "[:.]${p} "; then
+      printf '%s' "${p}"
+      return 0
     fi
-    printf '%s' "${p}"
-    return 0
   done
   printf '%s' "443"
 }
@@ -62,18 +67,33 @@ EOF
 }
 
 detect_sni_best() {
-  local host t best="" best_t="999"
+  local host t best="" best_t="999" tmp f i=0 pid
+  local -a pids=()
   command -v curl >/dev/null 2>&1 || return 1
+  tmp="$(mktemp -d 2>/dev/null)" || return 1
   while IFS= read -r host; do
     [ -n "${host}" ] || continue
-    t="$(curl -fsS --http2 --tlsv1.3 -o /dev/null --connect-timeout 3 --max-time 6 \
-      -w '%{time_appconnect}' "https://${host}" 2>/dev/null || true)"
+    (
+      t="$(curl -fsS --http2 --tlsv1.3 -o /dev/null --connect-timeout 3 --max-time 6 \
+        -w '%{time_appconnect}' "https://${host}" 2>/dev/null || true)"
+      printf '%s\t%s\n' "${host}" "${t}" >"${tmp}/${i}"
+    ) &
+    pids+=("$!")
+    i=$((i + 1))
+  done < <(sni_candidates)
+  for pid in "${pids[@]}"; do
+    wait "${pid}" 2>/dev/null || true
+  done
+  for f in "${tmp}"/*; do
+    [ -f "${f}" ] || continue
+    IFS=$'\t' read -r host t <"${f}" || continue
     [[ "${t}" =~ ^[0-9]+([.][0-9]+)?$ ]] || continue
     if awk -v a="${t}" -v b="${best_t}" 'BEGIN { exit !(a < b) }'; then
       best="${host}"
       best_t="${t}"
     fi
-  done < <(sni_candidates)
+  done
+  rm -rf -- "${tmp}"
   [ -n "${best}" ] || return 1
   printf '%s' "${best}"
 }
@@ -208,17 +228,47 @@ cli_add() {
 }
 
 cli_status() {
-  local n=0
+  local format="table" n=0 state cc
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --format)
+        [ "$#" -ge 2 ] || { print_err "--format 缺少参数值（可选 table/json/tsv）"; return 2; }
+        format="$2"
+        shift 2
+        ;;
+      --json) format="json"; shift ;;
+      --tsv) format="tsv"; shift ;;
+      *) shift ;;
+    esac
+  done
   init_storage
-  n="$(iter_node_tags | wc -l | tr -d ' ')"
-  printf '版本: %s\n' "${SCRIPT_VERSION}"
-  printf '服务: %s\n' "$(service_state)"
-  printf '节点: %s\n' "${n}"
-  printf '配置: %s\n' "${CONFIG_FILE}"
+  n="$(jq 'length' "${NODES_FILE}" 2>/dev/null || printf '0')"
+  state="$(service_state)"
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || printf 'unknown')"
+  case "${format}" in
+    json)
+      jq -n \
+        --arg version "${SCRIPT_VERSION}" \
+        --arg service "${state}" \
+        --arg nodes "${n}" \
+        --arg config "${CONFIG_FILE}" \
+        --arg congestion "${cc}" \
+        '{version:$version,service:$service,nodes:($nodes|tonumber),config:$config,congestion:$congestion}'
+      ;;
+    tsv)
+      printf '%s\t%s\t%s\t%s\t%s\n' "${SCRIPT_VERSION}" "${state}" "${n}" "${CONFIG_FILE}" "${cc}"
+      ;;
+    *)
+      printf '版本: %s\n' "${SCRIPT_VERSION}"
+      printf '服务: %s\n' "${state}"
+      printf '节点: %s\n' "${n}"
+      printf '配置: %s\n' "${CONFIG_FILE}"
+      ;;
+  esac
 }
 
 cli_doctor() {
-  local fail=0
+  local fail=0 warn=0 cert avail_mb cc
   init_storage
   printf '== %s doctor ==\n' "${SCRIPT_VERSION}"
   if [ -x "${XRAY_BIN}" ]; then
@@ -245,8 +295,38 @@ cli_doctor() {
     *运行中*) print_ok "服务运行中" ;;
     *) print_err "服务未运行"; fail=1 ;;
   esac
+  if argo_required && [ ! -x "${CLOUDFLARED_BIN}" ]; then
+    print_err "已启用 Argo 但缺少 cloudflared：${CLOUDFLARED_BIN}"
+    fail=1
+  fi
+  if [ -d "${CERT_DIR}" ] && command_exists openssl; then
+    while IFS= read -r cert; do
+      [ -n "${cert}" ] || continue
+      if ! openssl x509 -in "${cert}" -noout -checkend 604800 >/dev/null 2>&1; then
+        print_warn "证书已过期或将于 7 天内到期：${cert}"
+        warn=$((warn + 1))
+      fi
+    done < <(find "${CERT_DIR}" -maxdepth 1 -type f -name '*.crt' 2>/dev/null)
+  fi
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+  if [ -n "${cc}" ]; then
+    if [ "${cc}" = "bbr" ]; then
+      print_ok "内核拥塞控制：${cc}"
+    else
+      print_info "内核拥塞控制：${cc}（可在菜单 7 启用 BBR）"
+    fi
+  fi
+  avail_mb="$(df -Pm "${BASE_DIR}" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  if [[ "${avail_mb}" =~ ^[0-9]+$ ]] && [ "${avail_mb}" -lt 200 ]; then
+    print_warn "磁盘剩余空间较低：${avail_mb}MB（建议清理日志/缓存）"
+    warn=$((warn + 1))
+  fi
   if [ "${fail}" -eq 0 ]; then
-    print_ok "doctor 检查通过"
+    if [ "${warn}" -gt 0 ]; then
+      print_ok "doctor 检查通过（含 ${warn} 项提醒）"
+    else
+      print_ok "doctor 检查通过"
+    fi
   else
     print_warn "doctor 检查发现问题"
   fi

@@ -237,15 +237,30 @@ EOF
 
 otter_write_invitation() {
   local dir="$1" advertise="$2" sni="$3" token="$4" quic="$5"
-  local cert_b64 quic_json
+  local cert_b64 quic_json tmp
   cert_b64="$(base64 -w0 <"$dir/server.crt" 2>/dev/null || base64 <"$dir/server.crt" | tr -d '\n')" || return 1
   quic_json="true"
   if [ "$quic" = "0" ]; then
     quic_json="false"
   fi
-  printf '{"server":"%s","server_name":"%s","token":"%s","certificate":"%s","enable_quic":%s}\n' \
-    "$advertise" "$sni" "$token" "$cert_b64" "$quic_json" >"$dir/invitation.json" || return 1
-  chmod 600 "$dir/invitation.json" 2>/dev/null || true
+  tmp="$(mktemp "$dir/invitation.json.XXXXXX")" || return 1
+  if command -v jq >/dev/null 2>&1; then
+    if ! jq -nc \
+      --arg server "$advertise" \
+      --arg server_name "$sni" \
+      --arg token "$token" \
+      --arg certificate "$cert_b64" \
+      --argjson enable_quic "$quic_json" \
+      '{server:$server,server_name:$server_name,token:$token,certificate:$certificate,enable_quic:$enable_quic}' >"$tmp"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  else
+    printf '{"server":"%s","server_name":"%s","token":"%s","certificate":"%s","enable_quic":%s}\n' \
+      "$advertise" "$sni" "$token" "$cert_b64" "$quic_json" >"$tmp" || { rm -f "$tmp"; return 1; }
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$dir/invitation.json" || { rm -f "$tmp"; return 1; }
   return 0
 }
 

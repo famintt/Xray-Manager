@@ -23,14 +23,14 @@ _generate_self_signed() {
 
   for alg in "${algs[@]}"; do
     if [ "${alg}" = "ecdsa" ]; then
-      if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 36135 \
+      if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
         -keyout "${key_file}" -out "${cert_file}" -subj "/CN=${domain}" \
         -addext "${saf}" >/dev/null 2>&1; then
         return 0
       fi
       extfile="$(mktemp "${CERT_DIR}/.ext.XXXXXX")"
       printf '%s\n' "${saf}" >"${extfile}"
-      if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 36135 \
+      if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
         -keyout "${key_file}" -out "${cert_file}" -subj "/CN=${domain}" \
         -extfile "${extfile}" >/dev/null 2>&1; then
         rm -f "${extfile}"
@@ -38,14 +38,14 @@ _generate_self_signed() {
       fi
       rm -f "${extfile}"
     else
-      if openssl req -x509 -newkey rsa:2048 -nodes -days 36135 \
+      if openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
         -keyout "${key_file}" -out "${cert_file}" -subj "/CN=${domain}" \
         -addext "${saf}" >/dev/null 2>&1; then
         return 0
       fi
       extfile="$(mktemp "${CERT_DIR}/.ext.XXXXXX")"
       printf '%s\n' "${saf}" >"${extfile}"
-      if openssl req -x509 -newkey rsa:2048 -nodes -days 36135 \
+      if openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
         -keyout "${key_file}" -out "${cert_file}" -subj "/CN=${domain}" \
         -extfile "${extfile}" >/dev/null 2>&1; then
         rm -f "${extfile}"
@@ -64,13 +64,16 @@ ensure_tls_material() {
   local key_file="${CERT_DIR}/${tag}.key"
 
   if [ -f "$cert_file" ] && [ -f "$key_file" ]; then
-    chmod 600 "$cert_file" "$key_file"
-    printf '%s|%s' "$cert_file" "$key_file"
-    return 0
+    # 证书剩余有效期 >=30 天时直接复用；即将过期时重建自签证书（仅管理态自签路径，不触碰 custom）
+    if ! command_exists openssl || openssl x509 -in "$cert_file" -noout -checkend 2592000 >/dev/null 2>&1; then
+      chmod 600 "$cert_file" "$key_file"
+      printf '%s|%s' "$cert_file" "$key_file"
+      return 0
+    fi
+    print_warn "自签证书 ${cert_file} 将于 30 天内到期，正在自动重建。"
   fi
 
-  # 自签证书有效期 99 年（99×365=36135 天），配合证书指纹固定（pcs），
-  # 避免客户端的证书过期告警与频繁重建。
+  # 自签证书有效期 825 天（兼容 Apple / 现代客户端上限），到期前 30 天自动续建。
   if ! _generate_self_signed "$key_file" "$cert_file" "$domain"; then
     rm -f "${cert_file}" "${key_file}"
     print_err "自签证书生成失败（含 SAN）：${domain}"
