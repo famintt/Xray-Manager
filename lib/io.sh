@@ -44,13 +44,14 @@ install_atomic() {
   local dst="$2"
   local mode="${3:-0755}"
   local tmp
-  tmp="${dst}.tmp.$$"
-  rm -f "${tmp}"
+  # A unique sibling inode also isolates concurrent installs from subshells
+  # (which share $$). Never let mv treat a directory destination as a target.
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")" || return 1
   if ! install -m "${mode}" "${src}" "${tmp}" 2>/dev/null; then
     rm -f "${tmp}"
     return 1
   fi
-  if ! mv -f "${tmp}" "${dst}"; then
+  if ! mv -fT -- "${tmp}" "${dst}"; then
     rm -f "${tmp}"
     return 1
   fi

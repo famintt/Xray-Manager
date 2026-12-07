@@ -1,12 +1,16 @@
 # Xray Manager
 
-面向 Linux 服务器的 Xray 节点管理工具，提供核心安装、协议配置、节点分享、订阅上报、服务管理、备份恢复及独立 MTProxy 管理。
+## 项目介绍
 
-[在线命令生成器](https://xm.1733.dpdns.org/) · [下载与更新说明](https://github.com/famintt/Xray-Manager/releases)
+面向 Linux 服务器的命令行节点管理工具，可安装和配置 Xray、管理节点与分享链接、发布订阅，并提供服务管理、备份恢复和独立 MTProxy 管理。支持 VLESS + Vision/XHTTP/gRPC + Reality、VLESS + WebSocket/XHTTP/gRPC + TLS/CDN、TUIC v5、Hysteria2、Otter，以及 Cloudflare Argo。
 
-## 安装
+[在线命令生成器](https://xm.1733.dpdns.org/) · [下载与更新](https://github.com/famintt/Xray-Manager/releases)
 
-使用 root 用户或切换到 root shell 后执行。系统需要 Bash；Alpine 等精简系统请先安装 Bash。
+## 用法介绍
+
+### 安装
+
+以 root 用户运行；准备好 `curl` 或 `wget`。
 
 ```bash
 bash <(curl -fsSL https://github.com/famintt/Xray-Manager/releases/latest/download/install.sh)
@@ -19,43 +23,41 @@ xm
 bash <(wget -qO- https://github.com/famintt/Xray-Manager/releases/latest/download/install.sh)
 ```
 
-安装器会准备依赖和管理命令。首次配置可使用交互菜单，也可以在在线生成器中选择协议、端口、节点名和订阅设置，再复制命令到服务器执行。
+安装后运行 `xm` 打开交互菜单。安装器会在 Alpine 等精简系统中尝试准备 Bash。
 
-## 协议与端口
+### 协议与端口
 
-填写端口变量即启用对应协议，留空则不创建。端口范围为 1–65535；同一机器上的监听端口应避开已有服务。TUIC、Hysteria2 和 Otter QUIC 需要开放 UDP。
+为端口变量赋值即可启用协议；未填写的协议不会创建。端口范围为 `1–65535`，同机端口不能冲突。TUIC、Hysteria2 和 Otter QUIC 需要开放 UDP。
 
-| 端口变量 | 协议 |
+| 变量 | 协议或用途 |
 |---|---|
 | `vlrt` | VLESS + Vision + Reality |
 | `xrpt` | VLESS + XHTTP + Reality |
 | `grpt` | VLESS + gRPC + Reality |
-| `wspt` | VLESS + WebSocket + TLS + CDN |
-| `xwpt` | VLESS + XHTTP + TLS + CDN |
-| `gwpt` | VLESS + gRPC + TLS + CDN |
-| `tupt` | TUIC v5 独立侧车 |
-| `hypt` | Hysteria2 独立侧车 |
-| `otpt` | Otter 独立侧车 |
+| `wspt` | VLESS + WebSocket + TLS/CDN |
+| `xwpt` | VLESS + XHTTP + TLS/CDN |
+| `gwpt` | VLESS + gRPC + TLS/CDN |
+| `tupt` | TUIC v5 |
+| `hypt` | Hysteria2 |
+| `otpt` | Otter |
+| `argo=vlpt`、`argo_pt` | 启用 Argo 并设置本地端口 |
+| `mtpt` | 独立 MTProxy 监听端口 |
 
-Reality、WebSocket、XHTTP 和 gRPC 由 Xray 提供；TUIC、Hysteria2 与 Otter 由管理器托管独立进程。
+### 一键部署与常用参数
 
-Argo 通过 `argo=vlpt` 启用，本地监听端口由 `argo_pt` 指定。MTProxy 使用独立的 `mtpt` 端口变量。
-
-## 一键配置
-
-安装并创建 Reality、Hysteria2 节点：
+以下示例安装管理器并添加 Reality、Hysteria2 节点：
 
 ```bash
 vlrt=2083 hypt=11443 name='HK' bash <(curl -fsSL https://github.com/famintt/Xray-Manager/releases/latest/download/install.sh) ins
 ```
 
-已经安装时直接追加：
+管理器已安装时，直接追加节点：
 
 ```bash
 tupt=10443 name='HK' xm ins
 ```
 
-`ins` 保留已有节点并追加；`rep` 按本次参数替换现有节点。需要重建时先确认现有节点及备份：
+`ins` 保留已有节点并追加。`rep` 会按本次参数替换现有节点；已有节点时需要交互确认，或显式设置 `XM_CONFIRM_REPLACE=1`：
 
 ```bash
 XM_CONFIRM_REPLACE=1 vlrt=2083 hypt=11443 name='HK' xm rep
@@ -63,102 +65,74 @@ XM_CONFIRM_REPLACE=1 vlrt=2083 hypt=11443 name='HK' xm rep
 
 | 参数 | 用途 |
 |---|---|
-| `name` | 节点显示名前缀 |
-| `uuid`、`passwd` | 指定 UUID 或密码；留空自动生成 |
-| `vl_sni`、`tu_sni`、`hy_sni` | 对应协议使用的 SNI |
-| `server_ip`、`direct_host` | 分享链接使用的公网地址或域名 |
-| `reality_private`、`reality_public` | 固定 Reality 密钥对，需要同时提供 |
-| `net_tune=0` | 关闭自动网络调优 |
+| `name` | 节点名称前缀 |
+| `uuid`、`passwd` | 指定 UUID 或密码；留空时自动生成 |
+| `vl_sni`、`tu_sni`、`hy_sni` | 设置对应协议的 SNI |
+| `server_ip`、`direct_host` | 设置分享链接使用的公网 IP 或域名 |
+| `reality_private`、`reality_public` | 固定 Reality 密钥对，需同时提供 |
+| `net_tune=1` | 显式启用网络调优；默认关闭 |
+| `tuic_zero_rtt=1` | 允许 TUIC 恢复连接使用 0-RTT；默认关闭，需接受早期数据可能重放 |
 
+NAT 主机需在服务商面板映射使用的 TCP/UDP 端口。
 
-NAT 主机需要在服务商面板映射所用 TCP/UDP 端口。通过代理或 WARP 出网时，应确认分享链接使用的是可入站地址。
-
-## 日常管理
+### 日常管理
 
 ```bash
-xm                  # 交互菜单：安装/更新、节点、重启和全局设置
+xm                  # 打开交互菜单
 xm list             # 查看节点与分享链接
 xm add --protocol reality --port 24483  # 添加 Reality 节点
 xm status           # 查看运行状态
-xm doctor           # 只读诊断
+xm doctor           # 执行只读诊断
 xm logs             # 查看核心日志
 xm core             # 安装或更新核心组件并重建配置
-xm restart          # 重启主服务及侧车
+xm restart          # 重启服务
 xm restore          # 从本地快照恢复
 xm delall           # 删除全部节点
-xm un               # 卸载本管理器
+xm un               # 卸载 Xray Manager
 ```
 
-管理器项目更新和服务重启也可从交互菜单执行。恢复前先查看当前状态及可用快照；操作失败时按照终端给出的恢复路径处理。`delall`、`rep` 和 `un` 会改变现有部署。
+订阅命令：`xm sub url` 查看或生成订阅地址，`xm sub status` 查看状态，`xm sub` 输出 Base64 订阅，`xm sub stop` 停止本地订阅服务。恢复前先检查当前状态和可用快照。
 
-## 固定 Worker 订阅
+### Worker 固定订阅
 
-使用 [sub-worker](https://github.com/famintt/sub-worker) 提供固定订阅入口。先在 Worker 中配置读取和设备上报凭据，再在创建节点时加入：
+先按 [sub-worker](https://github.com/famintt/sub-worker) 的说明部署订阅服务，再将 HTTPS Worker 根地址与凭据传给管理器：
 
 ```bash
-vlrt=2083 name='HK' sub=1 sub_mode=worker sub_domain='https://sbsub.example.com' sub_machine='hk1' sub_read_token='<独立读取凭据>' sub_report_token='<独立上报凭据>' xm ins
+vlrt=2083 name='HK' sub=1 sub_mode=worker sub_domain='https://sbsub.example.com' sub_read_token='<只读凭据>' sub_report_token='<上报凭据>' xm ins
 ```
 
-`sub_domain` 使用 HTTPS Worker 根地址；`sub_machine` 是稳定的机器别名，建议使用小写字母、数字和连字符。读取和上报使用两个不同的凭据；Mihomo Manager 要求 URL-safe 随机值且至少 22 位。
-
-```bash
-xm sub url          # 显示或生成订阅地址
-xm sub status       # 查看订阅状态及可用格式
-xm sub              # 输出 Base64 订阅
-xm sub stop         # 停止本地订阅服务
-```
-
-单机地址为 `/sub/<machine>/<READ_TOKEN>`，合并地址为 `/sub/<READ_TOKEN>`。订阅格式与客户端支持有关：Snell 使用支持该协议的客户端，Otter 使用对应客户端或兼容格式。Worker 的手工覆盖内容优先时，需要在管理端核对。
-
-临时订阅使用 `sub=1 sub_mode=temp`，会启动本地静态服务和临时隧道；临时域名可能变化。
+读取凭据和上报凭据应分别设置。`sub_machine` 可用于指定稳定的机器标识。临时本地订阅可设 `sub=1 sub_mode=temp`；该模式使用临时隧道域名。
 
 ### Sub-Store 直报
 
 ```bash
-vlrt=2083 name='HK' sub=1 sub_mode=substore sub_domain='https://substore.example.com' sub_api=cloudflare sub_machine='hk1' sub_token='<Sub-Store管理凭据>' xm ins
+vlrt=2083 name='HK' sub=1 sub_mode=substore sub_domain='https://substore.example.com' sub_api=cloudflare sub_machine='hk1' sub_token='<Sub-Store 管理凭据>' xm ins
 ```
 
-`sub_api=official` 使用官方 API；`sub_api=cloudflare` 使用 Cloudflare-native API。建议每台机器使用独立订阅名。`sub_target` 可选 `SingBox`、`ClashMeta` 或 `auto`，按后端和客户端支持选择。
+`sub_api` 支持 `cloudflare` 和 `official`；命令行未指定时使用 `official`，在线生成器默认选择 `cloudflare`。`sub_target` 可设为 `SingBox`、`ClashMeta` 或 `auto`。
 
-## CDN 与 Argo
+### Argo
 
-CDN 连接地址和回源域名分别配置：`cdn_host:cdn_port` 是客户端连接的边缘地址，`ws_cdn_sni` 是用于 SNI/Host 的真实回源域名。`wspt`、`xwpt` 或 `gwpt` 是服务器监听及回源端口；使用非默认回源端口时，需要在 Cloudflare 配置对应的 Origin Rule。
-
-`ws_cert_mode=self` 配合 Cloudflare Full；`ws_cert_mode=custom` 配合 Full (Strict) 和有效源站证书。 自定义证书可通过 `cert_b64`、`key_b64` 传入，在线生成器可从 PEM 内容生成参数；也支持已上传文件的 `cert_path`、`key_path`。
-
-创建 Argo 节点：
+默认使用 XHTTP；也可通过 `argo_transport` 选择 `ws` 或 `grpc`。
 
 ```bash
-argo=vlpt argo_pt=18080 argo_transport=ws name='HK' xm ins
+argo=vlpt argo_pt=18080 argo_transport=xhttp name='HK' xm ins
 ```
 
-| 参数 | 用途 |
-|---|---|
-| `argo=vlpt`、`argo_pt` | 启用 Argo 并指定本地端口 |
-| `argo_transport` | Argo 传输：`ws`、`xhttp` 或 `grpc` |
-| `endpoint_domain`、`argo_token` | 固定隧道域名与 Token；临时隧道留空 |
-| `argo_cdn_host`、`argo_cdn_port` | 可选的客户端边缘连接地址及端口 |
+默认创建临时隧道。固定隧道需同时提供 `argo_mode=token`、`endpoint_domain` 和 `argo_token`。部署后运行 `xm list` 查看分享链接。
 
-固定隧道需要同时配置域名和 Token；临时隧道由服务分配域名。优选地址仅控制客户端连接入口，SNI 和 Host 仍应使用隧道域名。部署后用 `xm list` 获取最终链接。
-
-## Otter
-
-Otter 由独立侧车进程提供，使用专用客户端连接：
+### Otter
 
 ```bash
-otpt=24444 ot_sni=www.apple.com ot_quic=1 name='HK' xm ins
+otpt=24444 ot_sni=www.apple.com ot_quic=1 ot_name='HK 出口' ot_quic_window=high xm ins
 xm list
 ```
 
-`ot_quic=1` 同时开放同端口 UDP/QUIC，`0` 仅使用 TCP。需要指定对外地址时设置 `ot_advertise`。复制生成的 `otter://` 邀请链接到兼容客户端，例如：
+`ot_quic=1` 开启 TCP 与 UDP/QUIC；设为 `0` 时仅使用 TCP。`ot_name` 设置客户端显示名称，留空时使用节点名称或 SNI。`ot_quic_window` 可设 `default` 或 `high`；留空时按可用内存选择。需要指定对外地址时设置 `ot_advertise`。将生成的 `otter://` 邀请链接导入兼容客户端。
 
-```bash
-otter-client run --link 'otter://...' --socks-listen 127.0.0.1:1080
-```
+### MTProxy
 
-## MTProxy
-
-MTProxy 使用独立的 `mtp` 命令和工作目录：
+安装并启动 MTProxy：
 
 ```bash
 mtpt=20086 bash <(curl -fsSL https://github.com/famintt/Xray-Manager/releases/latest/download/install.sh)
@@ -167,10 +141,4 @@ mtp restart
 mtp un
 ```
 
-`mtpt` 指定监听端口；可选 `mtp_domain` 指定伪装域名、`mtp_secret` 指定 32 位十六进制密钥、`mtp_ip_mode=v4|v6|dual` 指定监听模式。`mtp info` 输出 Telegram 连接链接。卸载节点管理器和卸载 MTProxy 分别执行。
-
-## 文件与界面部署
-
-管理数据、配置、证书、日志和快照位于 `/usr/local/etc/xray-manager/`，项目模块位于 `/usr/local/lib/xray-manager/`。保留节点和密钥时，应一起备份状态、设置、证书及对应恢复材料。
-
-网页生成器位于 `interface/`。修改 `interface/index.html` 后执行 `python3 interface/build.py`，再进入该目录运行 `npx wrangler deploy`，或将 `worker.js` 部署到 Cloudflare Workers。自定义 Worker 名称和域名在 `interface/wrangler.toml` 配置。
+可选参数：`mtp_domain` 指定伪装域名，`mtp_secret` 指定 32 位十六进制密钥，`mtp_ip_mode` 选择 `v4`、`v6` 或 `dual` 监听模式。`mtp info` 会显示 Telegram 连接链接。

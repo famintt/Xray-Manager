@@ -111,7 +111,7 @@ check_eq "node_meta 协议" "$(node_meta p1 | sed -n '1p')" "vless-reality"
 check_eq "node_meta UUID" "$(node_meta p1 | sed -n '4p')" "11111111-1111-1111-1111-111111111111"
 
 for tag in p1 p2 p3 p4 p5 p6 p7 p8 p9; do
-  if render_inbound_for_tag "$tag" >/tmp/xm-${tag}.json 2>/tmp/xm-${tag}.err; then pass "render ${tag}"; else fail "render ${tag}: $(cat /tmp/xm-${tag}.err)"; fi
+  if render_inbound_for_tag "$tag" >"${BASE_DIR}/render-${tag}.json" 2>"${BASE_DIR}/render-${tag}.err"; then pass "render ${tag}"; else fail "render ${tag}: $(cat "${BASE_DIR}/render-${tag}.err")"; fi
 done
 check_eq "XHTTP 默认模式" "$(render_inbound_for_tag p2 | jq -r '.streamSettings.xhttpSettings.mode')" "auto"
 check_eq "XHTTP CDN 模式" "$(render_inbound_for_tag p5 | jq -r '.streamSettings.xhttpSettings.mode')" "auto"
@@ -126,7 +126,7 @@ check_eq "XHTTP 显式 fast sc" "$(XM_XHTTP_MODE=stream-one XM_XHTTP_SC_MIN_POST
 check_eq "TUIC/HY 不写入 Xray" "$(render_inbound_for_tag p10 2>/dev/null)$(render_inbound_for_tag p11 2>/dev/null)" ""
 render_config
 check_eq "Xray inbounds 数量" "$(jq '.inbounds|length' "${CONFIG_FILE}")" "9"
-if "$XRAY_BIN" run -test -c "${CONFIG_FILE}" >/tmp/xm-xray-test.out 2>&1; then pass "Xray 配置校验"; else fail "Xray 配置校验: $(tail -3 /tmp/xm-xray-test.out)"; fi
+if "$XRAY_BIN" run -test -c "${CONFIG_FILE}" >"${BASE_DIR}/xray-test.out" 2>&1; then pass "Xray 配置校验"; else fail "Xray 配置校验: $(tail -3 "${BASE_DIR}/xray-test.out")"; fi
 check_contains "TUIC 配置" "$(cat "${TUIC_CONFIG_FILE}")" '"users"'
 # Hysteria 读 YAML，但配置由 jq 生成（JSON 是合法 YAML 子集）；
 # 早期断言按 YAML 裸文本写死，生成方式改为 jq 后失效，这里按语义判定。
@@ -245,6 +245,7 @@ check_eq "命名：XUDP" "$(ENV_NAME=MiXeD auto_node_name XUDP)" "MiXeD-XUDP"
 
 # --- 拓扑校验 ---------------------------------------------------------------
 if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t' xray_validate_topology 2>/dev/null; then pass "拓扑校验 接受合法节点集"; else fail "拓扑校验 接受合法节点集"; fi
+if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t\nb\totter\t21002\t' xray_validate_topology 2>/dev/null; then pass "拓扑校验 接受 otter 侧车节点"; else fail "拓扑校验 接受 otter 侧车节点"; fi
 if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t\nb\tvless-xhttp-reality\t21001\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝端口冲突"; else pass "拓扑校验 拒绝端口冲突"; fi
 if XRAY_TOPOLOGY_ROWS=$'a\tss\t21001\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝未支持协议"; else pass "拓扑校验 拒绝未支持协议"; fi
 if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t70000\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝越界端口"; else pass "拓扑校验 拒绝越界端口"; fi

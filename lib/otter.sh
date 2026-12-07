@@ -9,12 +9,12 @@
 # 链接由邀请信息生成，只能被 otter-client 导入；主流客户端不认，因此不会
 # 出现在 Clash/sing-box 订阅里（订阅生成会跳过 otter 节点）。
 
-OTTER_RELEASE_BASE="${OTTER_RELEASE_BASE:-https://github.com/virgo699/otter-proxy/releases/latest/download}"
+OTTER_VERSION="${OTTER_VERSION:-0.2.7}"
+OTTER_RELEASE_TAG="${OTTER_RELEASE_TAG:-v${OTTER_VERSION}}"
+OTTER_RELEASE_BASE="${OTTER_RELEASE_BASE:-https://github.com/virgo699/otter-proxy/releases/download/${OTTER_RELEASE_TAG}}"
 # 自建静态二进制（musl，无 glibc 依赖）：官方 Release 只有 glibc>=2.34 构建，
 # Debian 10/11、CentOS、Alpine 等机器跑不起来。这里优先用我们的静态构建。
-OTTER_STATIC_BASE="${OTTER_STATIC_BASE:-https://github.com/famintt/Singbox-Manager/releases/download/otter-static-0.2.6}"
-OTTER_STATIC_SHA256_X86_64='a191257b64d5e602ac75cf726a11bac833803719b1bda6395f4fada76dd27c1a'
-OTTER_STATIC_SHA256_AARCH64='b037bf1339e285083155cfd34d083c90c56bc561b1e3e959ceb2d153546f5d0b'
+OTTER_STATIC_BASE="${OTTER_STATIC_BASE:-https://github.com/famintt/Singbox-Manager/releases/download/otter-static-${OTTER_VERSION}}"
 OTTER_DEFAULT_SNI="${OTTER_DEFAULT_SNI:-www.apple.com}"
 
 otter_root_dir() {
@@ -44,144 +44,195 @@ otter_service_unit() {
   printf '/etc/systemd/system/otter-%s.service\n' "$tag"
 }
 
-otter_asset_name() {
-  case "$(uname -m 2>/dev/null)" in
-  x86_64 | amd64) printf 'otter-proxy-linux-x86_64.tar.gz\n' ;;
-  aarch64 | arm64) printf 'otter-proxy-linux-aarch64.tar.gz\n' ;;
-  *) return 1 ;;
-  esac
-}
-
 otter_binary_ready() {
-  local bin
-  bin="$(otter_server_bin)"
-  [ -x "$bin" ]
+  otter_binary_pin_matches
 }
 
 # 下载并安装 otter-server：优先使用带固定摘要的静态构建；
-# 静态构建不可用时按失败关闭策略中止（官方构建仅在显式提供摘要时可用）。
-otter_static_asset() {
+# 静态构建不可用时按失败关闭策略中止；显式允许时才使用同版本官方固定摘要。
+otter_target_arch() {
   case "$(uname -m)" in
-  x86_64 | amd64) printf '%s\n' "otter-server-linux-x86_64-musl" ;;
-  aarch64 | arm64) printf '%s\n' "otter-server-linux-aarch64-musl" ;;
+  x86_64 | amd64) printf 'x86_64\n' ;;
+  aarch64 | arm64) printf 'aarch64\n' ;;
   *) return 1 ;;
   esac
+}
+
+otter_static_asset() {
+  local arch
+  arch="$(otter_target_arch)" || return 1
+  printf 'otter-server-linux-%s-musl\n' "$arch"
+}
+
+otter_asset_name() {
+  local arch
+  arch="$(otter_target_arch)" || return 1
+  printf 'otter-proxy-linux-%s.tar.gz\n' "$arch"
 }
 
 otter_static_sha256() {
-  case "$(uname -m)" in
-  x86_64 | amd64) printf '%s\n' "$OTTER_STATIC_SHA256_X86_64" ;;
-  aarch64 | arm64) printf '%s\n' "$OTTER_STATIC_SHA256_AARCH64" ;;
+  local arch expected
+  arch="$(otter_target_arch)" || return 1
+  expected="${OTTER_STATIC_SHA256[$arch]:-}"
+  if [ "${XM_TEST_MODE:-0}" = 1 ] && [ -n "${OTTER_TEST_STATIC_SHA256:-}" ]; then
+    expected="$OTTER_TEST_STATIC_SHA256"
+  fi
+  [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+  printf '%s\n' "${expected,,}"
+}
+
+otter_archive_sha256() {
+  local arch expected
+  arch="$(otter_target_arch)" || return 1
+  expected="${OTTER_ARCHIVE_SHA256[$arch]:-}"
+  if [ "${XM_TEST_MODE:-0}" = 1 ] && [ -n "${OTTER_TEST_ARCHIVE_SHA256:-}" ]; then
+    expected="$OTTER_TEST_ARCHIVE_SHA256"
+  fi
+  [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+  printf '%s\n' "${expected,,}"
+}
+
+otter_binary_receipt() { printf '%s.receipt\n' "$(otter_server_bin)"; }
+
+otter_sha256_file() {
+  local result
+  result="$(sha256sum "$1" 2>/dev/null | awk '{print $1}')" || return 1
+  [[ "$result" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$result"
+}
+
+otter_candidate_version_matches() {
+  local candidate="$1" output
+  if command -v timeout >/dev/null 2>&1; then
+    output="$(timeout -k 1 10 "$candidate" --version 2>&1)" || return 1
+  else
+    output="$("$candidate" --version 2>&1)" || return 1
+  fi
+  printf '%s\n' "$output" | awk -v want="$OTTER_VERSION" '
+    {for(i=1;i<=NF;i++){v=$i; sub(/^v/,"",v); if(v==want) found=1}}
+    END{exit !found}'
+}
+
+otter_binary_pin_matches() {
+  local bin receipt arch source asset_sha binary_sha expected actual
+  bin="$(otter_server_bin)"; receipt="$(otter_binary_receipt)"
+  [ -x "$bin" ] && [ -f "$receipt" ] && [ ! -L "$bin" ] && [ ! -L "$receipt" ] || return 1
+  arch="$(otter_target_arch)" || return 1
+  grep -Fxq 'schema=1' "$receipt" && grep -Fxq "version=$OTTER_VERSION" "$receipt" &&
+    grep -Fxq "arch=$arch" "$receipt" || return 1
+  source="$(sed -n 's/^source=//p' "$receipt")"
+  asset_sha="$(sed -n 's/^asset_sha256=//p' "$receipt")"
+  binary_sha="$(sed -n 's/^binary_sha256=//p' "$receipt")"
+  case "$source" in
+  static) expected="$(otter_static_sha256)" || return 1 ;;
+  upstream) expected="$(otter_archive_sha256)" || return 1 ;;
   *) return 1 ;;
   esac
+  [ "$asset_sha" = "$expected" ] && [[ "$binary_sha" =~ ^[a-f0-9]{64}$ ]] || return 1
+  [ "$source" != static ] || [ "$binary_sha" = "$expected" ] || return 1
+  actual="$(otter_sha256_file "$bin")" || return 1
+  [ "$actual" = "$binary_sha" ]
+}
+
+otter_binary_is_static() {
+  local receipt
+  receipt="$(otter_binary_receipt)"
+  [ -f "$receipt" ] && [ ! -L "$receipt" ] && grep -Fxq 'source=static' "$receipt"
+}
+
+# One same-filesystem rename preserves a live process's open executable inode.
+otter_publish_candidate() {
+  local candidate="$1" source="$2" arch="$3" asset_sha="$4" stage="$5"
+  local bin receipt binary_sha
+  bin="$(otter_server_bin)"; receipt="$(otter_binary_receipt)"
+  binary_sha="$(otter_sha256_file "$candidate")" || return 1
+  printf 'schema=1\nversion=%s\narch=%s\nsource=%s\nasset_sha256=%s\nbinary_sha256=%s\n' \
+    "$OTTER_VERSION" "$arch" "$source" "$asset_sha" "$binary_sha" >"$stage/receipt" || return 1
+  chmod 0600 "$stage/receipt" || return 1
+  [ ! -e "$bin" ] || cp -p -- "$bin" "$stage/old-binary" || return 1
+  [ ! -e "$receipt" ] || cp -p -- "$receipt" "$stage/old-receipt" || return 1
+  mv -fT -- "$candidate" "$bin" || return 1
+  if ! mv -fT -- "$stage/receipt" "$receipt"; then
+    if [ -f "$stage/old-binary" ]; then mv -fT -- "$stage/old-binary" "$bin" || return 1
+    else rm -f -- "$bin" || return 1; fi
+    if [ -f "$stage/old-receipt" ]; then mv -fT -- "$stage/old-receipt" "$receipt" || return 1
+    else rm -f -- "$receipt" || return 1; fi
+    return 1
+  fi
+  if [ "$source" = static ]; then
+    : >"$stage/static-marker" || return 1
+    mv -fT -- "$stage/static-marker" "$bin.static" || true
+  else
+    rm -f -- "$bin.static"
+  fi
+  print_ok "otter-server $OTTER_VERSION 已安装（$source）：$bin"
 }
 
 otter_install_static_binary() {
-  local asset expected bin_dir bin tmp actual
+  local asset expected arch bin_dir tmp actual candidate rc=0
   asset="$(otter_static_asset)" || return 1
   expected="$(otter_static_sha256)" || return 1
   command -v curl >/dev/null 2>&1 || return 1
-  bin_dir="$(otter_bin_dir)"
-  bin="$(otter_server_bin)"
-  mkdir -p "$bin_dir" || return 1
-  tmp="$(mktemp -d 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/otter-static.$$")"
-  mkdir -p "$tmp" || return 1
-  print_info "下载 otter-server 静态构建（${asset}）..."
-  if ! curl -fsSL --connect-timeout 15 --max-time 300 -o "$tmp/$asset" "${OTTER_STATIC_BASE}/${asset}"; then
-    rm -rf "$tmp"
-    print_warn "静态构建下载失败，回退官方 Release。"
-    return 1
+  arch="$(otter_target_arch)" || return 1
+  bin_dir="$(otter_bin_dir)"; mkdir -p "$bin_dir" || return 1
+  tmp="$(mktemp -d "$bin_dir/.otter-install.XXXXXX")" || return 1
+  print_info "下载 otter-server $OTTER_VERSION 静态构建（$asset）..."
+  if ! curl -fsSL --connect-timeout 15 --max-time 300 -o "$tmp/$asset" "$OTTER_STATIC_BASE/$asset"; then
+    rm -rf -- "$tmp"; print_warn 'Otter 静态构建下载失败。'; return 1
   fi
-  actual="$(sha256sum "$tmp/$asset" 2>/dev/null | awk '{ print $1 }')"
+  actual="$(otter_sha256_file "$tmp/$asset")" || actual=''
   if [ "$actual" != "$expected" ]; then
-    rm -rf "$tmp"
-    print_warn "静态构建校验失败（期望 $expected，实际 $actual），回退官方 Release。"
-    return 1
+    rm -rf -- "$tmp"; print_warn "Otter 静态构建 SHA-256 不匹配（期望 $expected，实际 $actual）。"; return 1
   fi
-  if ! install -m 0755 "$tmp/$asset" "$bin"; then
-    rm -rf "$tmp"
-    print_warn "静态构建安装失败，回退官方 Release。"
-    return 1
+  candidate="$tmp/otter-server"
+  install -m 0755 -- "$tmp/$asset" "$candidate" || { rm -rf -- "$tmp"; return 1; }
+  if ! otter_candidate_version_matches "$candidate"; then
+    rm -rf -- "$tmp"; print_warn "Otter 静态构建未报告目标版本 $OTTER_VERSION。"; return 1
   fi
-  : >"${bin}.static"
-  rm -rf "$tmp"
-  print_ok "otter-server 已安装（静态）：$bin"
+  otter_publish_candidate "$candidate" static "$arch" "$expected" "$tmp" || rc=$?
+  rm -rf -- "$tmp"; return "$rc"
+}
+
+otter_install_upstream_binary() {
+  local asset expected arch bin_dir tmp actual extracted candidate rc=0
+  asset="$(otter_asset_name)" || return 1
+  expected="$(otter_archive_sha256)" || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  arch="$(otter_target_arch)" || return 1
+  bin_dir="$(otter_bin_dir)"; mkdir -p "$bin_dir" || return 1
+  tmp="$(mktemp -d "$bin_dir/.otter-install.XXXXXX")" || return 1
+  print_info "下载 otter-server $OTTER_VERSION 官方构建（$asset，SHA-256 固定）..."
+  if ! curl -fsSL --connect-timeout 15 --max-time 300 -o "$tmp/$asset" "$OTTER_RELEASE_BASE/$asset"; then
+    rm -rf -- "$tmp"; print_err "Otter 官方构建下载失败：$OTTER_RELEASE_BASE/$asset"; return 1
+  fi
+  actual="$(otter_sha256_file "$tmp/$asset")" || actual=''
+  if [ "$actual" != "$expected" ]; then
+    rm -rf -- "$tmp"; print_err "Otter 官方构建 SHA-256 不匹配（期望 $expected，实际 $actual）。"; return 1
+  fi
+  if ! tar -xzf "$tmp/$asset" -C "$tmp" 2>/dev/null; then
+    rm -rf -- "$tmp"; print_err 'Otter 官方构建解包失败。'; return 1
+  fi
+  extracted="$(find "$tmp" -type f -name otter-server -print -quit)"
+  [ -n "$extracted" ] || { rm -rf -- "$tmp"; print_err 'Otter 官方构建不含 otter-server。'; return 1; }
+  candidate="$tmp/otter-server.candidate"
+  install -m 0755 -- "$extracted" "$candidate" || { rm -rf -- "$tmp"; return 1; }
+  if ! otter_candidate_version_matches "$candidate"; then
+    rm -rf -- "$tmp"; print_err "Otter 官方构建未报告目标版本 $OTTER_VERSION。"; return 1
+  fi
+  otter_publish_candidate "$candidate" upstream "$arch" "$expected" "$tmp" || rc=$?
+  rm -rf -- "$tmp"; return "$rc"
 }
 
 otter_install_binary() {
-  local asset bin_dir bin tmp sums expected actual arch
-  if otter_binary_ready; then
-    return 0
-  fi
-  if otter_install_static_binary; then
-    return 0
-  fi
-  # 失败关闭：静态构建不可用或校验失败时，绝不回退到未固定摘要的官方 latest。
-  if [ "${OTTER_ALLOW_UPSTREAM:-0}" != "1" ]; then
-    print_err "otter-server 静态构建不可用或校验失败，已按失败关闭策略中止（不回退官方 latest）。"
-    print_info "确需上游官方构建：OTTER_ALLOW_UPSTREAM=1 OTTER_UPSTREAM_SHA256=<64位摘要> 重试。"
+  if otter_binary_pin_matches; then return 0; fi
+  otter_install_static_binary && return 0
+  # Keep the fallback explicit and version/hash pinned.
+  if [ "${OTTER_ALLOW_UPSTREAM:-0}" != 1 ]; then
+    print_err "Otter $OTTER_VERSION static asset is unavailable or failed verification; install stopped."
+    print_info 'If the host supports the upstream glibc build, retry with OTTER_ALLOW_UPSTREAM=1.'
     return 1
   fi
-  expected="${OTTER_UPSTREAM_SHA256:-}"
-  if ! printf '%s' "$expected" | grep -qE '^[a-fA-F0-9]{64}$'; then
-    print_err "OTTER_ALLOW_UPSTREAM=1 时必须提供 OTTER_UPSTREAM_SHA256（64 位十六进制摘要）。"
-    return 1
-  fi
-  expected="${expected,,}"
-  if ! asset="$(otter_asset_name)"; then
-    print_err "otter 不支持当前架构：$(uname -m 2>/dev/null)"
-    return 1
-  fi
-  if ! command -v curl >/dev/null 2>&1; then
-    print_err "otter 需要 curl 下载二进制。"
-    return 1
-  fi
-  bin_dir="$(otter_bin_dir)"
-  bin="$(otter_server_bin)"
-  mkdir -p "$bin_dir" || return 1
-  tmp="$(mktemp -d 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/otter.$$")"
-  mkdir -p "$tmp" || return 1
-
-  print_info "下载 otter-server（${asset}，官方构建，摘要已显式固定）..."
-  if ! curl -fsSL --connect-timeout 15 --max-time 300 \
-    -o "$tmp/$asset" "${OTTER_RELEASE_BASE}/${asset}"; then
-    rm -rf "$tmp"
-    print_err "otter-server 下载失败：${OTTER_RELEASE_BASE}/${asset}"
-    return 1
-  fi
-  actual="$(sha256sum "$tmp/$asset" 2>/dev/null | awk '{ print $1 }')"
-  if [ "$actual" != "$expected" ]; then
-    rm -rf "$tmp"
-    print_err "otter-server 校验失败：期望 $expected，实际 ${actual:-<空>}"
-    return 1
-  fi
-  if ! tar -xzf "$tmp/$asset" -C "$tmp" 2>/dev/null; then
-    rm -rf "$tmp"
-    print_err "otter-server 解包失败。"
-    return 1
-  fi
-  if ! install -m 0755 "$tmp/otter-proxy-linux-"*/otter-server "${bin}.candidate" 2>/dev/null; then
-    rm -rf "$tmp"
-    print_err "otter-server 安装失败。"
-    return 1
-  fi
-  # 候选文件先校验可执行，再原子替换，避免半截二进制覆盖可用版本。
-  if ! "${bin}.candidate" --help >/dev/null 2>&1 && ! "${bin}.candidate" --version >/dev/null 2>&1; then
-    rm -f "${bin}.candidate"
-    rm -rf "$tmp"
-    print_err "otter-server 候选不可执行，已放弃替换。"
-    return 1
-  fi
-  if ! mv -f "${bin}.candidate" "$bin"; then
-    rm -f "${bin}.candidate"
-    rm -rf "$tmp"
-    print_err "otter-server 替换失败。"
-    return 1
-  fi
-  rm -rf "$tmp"
-  chmod 0755 "$bin" 2>/dev/null || true
-  rm -f "${bin}.static"
-  print_ok "otter-server 已安装：$bin"
+  otter_install_upstream_binary
 }
 
 otter_new_token() {
@@ -235,60 +286,121 @@ EOF
   return 0
 }
 
-otter_write_invitation() {
-  local dir="$1" advertise="$2" sni="$3" token="$4" quic="$5"
-  local cert_b64 quic_json tmp
-  cert_b64="$(base64 -w0 <"$dir/server.crt" 2>/dev/null || base64 <"$dir/server.crt" | tr -d '\n')" || return 1
-  quic_json="true"
-  if [ "$quic" = "0" ]; then
-    quic_json="false"
-  fi
-  tmp="$(mktemp "$dir/invitation.json.XXXXXX")" || return 1
-  if command -v jq >/dev/null 2>&1; then
-    if ! jq -nc \
-      --arg server "$advertise" \
-      --arg server_name "$sni" \
-      --arg token "$token" \
-      --arg certificate "$cert_b64" \
-      --argjson enable_quic "$quic_json" \
-      '{server:$server,server_name:$server_name,token:$token,certificate:$certificate,enable_quic:$enable_quic}' >"$tmp"; then
-      rm -f "$tmp"
-      return 1
-    fi
-  else
-    printf '{"server":"%s","server_name":"%s","token":"%s","certificate":"%s","enable_quic":%s}\n' \
-      "$advertise" "$sni" "$token" "$cert_b64" "$quic_json" >"$tmp" || { rm -f "$tmp"; return 1; }
-  fi
-  chmod 600 "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$dir/invitation.json" || { rm -f "$tmp"; return 1; }
-  return 0
+otter_trim_name() {
+  local value="$1"
+  while [[ "$value" == [[:space:]]* ]]; do value="${value#?}"; done
+  while [[ "$value" == *[[:space:]] ]]; do value="${value%?}"; done
+  printf '%s' "$value"
 }
 
-# otter://<base64url(无填充) invitation.json>#<server_name>
+otter_resolve_node_name() {
+  local sni="$1" generic="${2:-}" value
+  if declare -F manager_env_or_setting_raw >/dev/null; then
+    value="$(manager_env_or_setting_raw ot_name ''; printf '.')"; value="${value%.}"
+  else
+    value="${ot_name:-}"
+  fi
+  if [ -n "$value" ]; then
+    value="$(otter_trim_name "$value")"
+    [ -n "$value" ] || { print_err 'ot_name must contain a non-whitespace character.'; return 1; }
+    printf '%s' "$value"
+  elif [ -n "$generic" ]; then
+    printf '%s-Otter' "$generic"
+  else
+    printf '%s' "$sni"
+  fi
+}
+
+otter_write_invitation() {
+  local dir="$1" advertise="$2" sni="$3" token="$4" quic="$5" name="${6:-}"
+  local cert_b64 quic_json=true tmp
+  command -v jq >/dev/null 2>&1 || { print_err 'Otter invitation generation requires jq.'; return 1; }
+  if [ -n "$name" ]; then
+    name="$(otter_trim_name "$name")"
+    [ -n "$name" ] || { print_err 'Otter node name must not be blank.'; return 1; }
+  fi
+  cert_b64="$(base64 -w0 <"$dir/server.crt" 2>/dev/null || base64 <"$dir/server.crt" | tr -d '\n')" || return 1
+  [ "$quic" != 0 ] || quic_json=false
+  tmp="$(mktemp "$dir/invitation.json.XXXXXX")" || return 1
+  if ! jq -nc --arg server "$advertise" --arg server_name "$sni" --arg token "$token" \
+    --arg certificate "$cert_b64" --arg name "$name" --argjson enable_quic "$quic_json" \
+    '{server:$server,server_name:$server_name,token:$token,certificate:$certificate}
+     + (if $name == "" then {} else {name:$name} end)
+     + (if $enable_quic then {} else {enable_quic:false} end)' >"$tmp"; then
+    rm -f -- "$tmp"; return 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$dir/invitation.json" || { rm -f -- "$tmp"; return 1; }
+}
+
+# Upstream v0.2.7 encodes whitespace, controls, '#' and '%' in the label.
+# Other UTF-8 characters remain readable; the payload is base64url without padding.
 otter_link_from_invitation() {
-  local dir="$1" sni="$2" payload
-  payload="$(base64 -w0 <"$dir/invitation.json" 2>/dev/null || base64 <"$dir/invitation.json" | tr -d '\n')" || return 1
+  local dir="$1" payload fragment
+  command -v jq >/dev/null 2>&1 || return 1
+  payload="$(jq -cj . "$dir/invitation.json" | base64 -w0 2>/dev/null)" || return 1
   payload="$(printf '%s' "$payload" | tr '+/' '-_' | tr -d '=')"
-  printf 'otter://%s#%s\n' "$payload" "$sni"
+  fragment="$(jq -jr '
+    (.name // .server_name) | explode |
+    map(. as $c | [.] | implode |
+      if $c <= 32 or ($c >= 127 and $c <= 160) or $c == 35 or $c == 37 or
+         $c == 5760 or ($c >= 8192 and $c <= 8202) or $c == 8232 or $c == 8233 or
+         $c == 8239 or $c == 8287 or $c == 12288 then @uri else . end) | join("")' \
+    "$dir/invitation.json")" || return 1
+  printf 'otter://%s#%s\n' "$payload" "$fragment"
+}
+
+otter_quic_window_profile() {
+  local profile memory
+  if declare -F manager_env_or_setting >/dev/null; then
+    profile="$(manager_env_or_setting ot_quic_window '')"
+  else
+    profile="${ot_quic_window:-}"
+  fi
+  case "${profile,,}" in
+  default | high) printf '%s\n' "${profile,,}"; return 0 ;;
+  '' | auto) ;;
+  *) print_err 'ot_quic_window must be auto, default or high.'; return 1 ;;
+  esac
+  memory=''
+  if declare -F effective_memory_kb >/dev/null; then memory="$(effective_memory_kb)" || memory=''; fi
+  if [[ "$memory" =~ ^[0-9]+$ ]] && [ "$memory" -ge 524288 ]; then printf 'high\n'
+  else printf 'default\n'; fi
+}
+
+otter_toml_string() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  printf '"%s"' "$value"
 }
 
 otter_write_server_toml() {
-  local dir="$1" port="$2" token="$3" quic="$4"
+  local dir="$1" port="$2" token="$3" quic="$4" profile="${5:-}" tmp
+  [ -n "$profile" ] || profile="$(otter_quic_window_profile)" || return 1
+  case "$profile" in default | high) ;; *) return 1 ;; esac
+  tmp="$(mktemp "$dir/server.toml.XXXXXX")" || return 1
   {
     printf 'listen_tcp = "0.0.0.0:%s"\n' "$port"
-    if [ "$quic" = "0" ]; then
-      printf 'listen_quic = ""\n'
-      printf 'enable_quic = false\n'
+    if [ "$quic" = 0 ]; then
+      printf 'listen_quic = ""\nenable_quic = false\n'
     else
-      printf 'listen_quic = "0.0.0.0:%s"\n' "$port"
-      printf 'enable_quic = true\n'
+      printf 'listen_quic = "0.0.0.0:%s"\nenable_quic = true\n' "$port"
     fi
-    printf 'token = "%s"\n' "$token"
-    printf 'cert_file = "%s/server.crt"\n' "$dir"
-    printf 'key_file = "%s/server.key"\n' "$dir"
-  } >"$dir/server.toml" || return 1
-  chmod 600 "$dir/server.toml" 2>/dev/null || true
-  return 0
+    printf 'token = %s\n' "$(otter_toml_string "$token")"
+    printf 'cert_file = %s\n' "$(otter_toml_string "$dir/server.crt")"
+    printf 'key_file = %s\n' "$(otter_toml_string "$dir/server.key")"
+    if [ "$profile" = high ]; then
+      printf 'quic_stream_receive_window_bytes = 16777216\nquic_receive_window_bytes = 67108864\nquic_send_window_bytes = 33554432\n'
+    else
+      printf 'quic_stream_receive_window_bytes = 8388608\nquic_receive_window_bytes = 33554432\nquic_send_window_bytes = 16777216\n'
+    fi
+  } >"$tmp" || { rm -f -- "$tmp"; return 1; }
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$dir/server.toml" || { rm -f -- "$tmp"; return 1; }
 }
 
 otter_proc_matches() {
@@ -371,13 +483,9 @@ otter_start_node() {
     return $?
   fi
   bin="$(otter_server_bin)"
-  if [ ! -x "$bin" ]; then
-    if ! otter_install_binary; then
-      return 1
-    fi
-  fi
+  otter_install_binary || return 1
   local compat_env="" env_line=""
-  if [ ! -f "${bin}.static" ] && otter_compat_required; then
+  if ! otter_binary_is_static && otter_compat_required; then
     if ! otter_ensure_gcompat; then
       print_err "musl 系统需要 gcompat（glibc 兼容层）才能运行 otter，自动安装失败。"
       return 1
@@ -423,7 +531,7 @@ EOF
     systemctl daemon-reload >/dev/null 2>&1 || return 1
     if systemctl enable --now "otter-${tag}.service" >/dev/null 2>&1; then
       local attempt
-      for attempt in 1 2 3 4 5; do otter_node_ready "$tag" && return 0; sleep 1; done
+      for ((attempt = 0; attempt < 5; attempt++)); do otter_node_ready "$tag" && return 0; sleep 1; done
       return 1
     fi
     print_warn "otter 服务启动失败：otter-${tag}.service（journalctl -u otter-${tag} 查看原因）"
@@ -435,7 +543,7 @@ EOF
   managed_spawn "$pidfile" "$dir/server.log" "${launch[@]}" || return 1
   managed_wait_exec "$pidfile" otter_proc_matches "$tag" || return 1
   local attempt
-  for attempt in 1 2 3 4 5; do otter_node_ready "$tag" && return 0; sleep 1; done
+  for ((attempt = 0; attempt < 5; attempt++)); do otter_node_ready "$tag" && return 0; sleep 1; done
   otter_stop_node "$tag" || true
   return 1
 }
@@ -468,12 +576,72 @@ otter_status_line() {
   printf '  %-14s 端口 %-6s %s\n' "$tag" "${port:-?}" "$state"
 }
 
+otter_refresh_server_windows() {
+  local dir="$1" profile="$2" tmp stream receive send
+  case "$profile" in
+  default) stream=8388608; receive=33554432; send=16777216 ;;
+  high) stream=16777216; receive=67108864; send=33554432 ;;
+  *) return 1 ;;
+  esac
+  [ -f "$dir/server.toml" ] && [ ! -L "$dir/server.toml" ] || return 1
+  tmp="$(mktemp "$dir/server.toml.XXXXXX")" || return 1
+  # Update only root-level window keys; retain credentials and policy settings.
+  if ! awk -v s="$stream" -v r="$receive" -v w="$send" '
+    function emit(){
+      print "quic_stream_receive_window_bytes = "s
+      print "quic_receive_window_bytes = "r
+      print "quic_send_window_bytes = "w
+      emitted=1
+    }
+    /^[[:space:]]*\[/ {if(!emitted)emit(); table=1}
+    !table && /^[[:space:]]*quic_(stream_receive|receive|send)_window_bytes[[:space:]]*=/ {next}
+    {print}
+    END {if(!emitted)emit()}' "$dir/server.toml" >"$tmp"; then
+    rm -f -- "$tmp"; return 1
+  fi
+  chmod 0600 "$tmp" || { rm -f -- "$tmp"; return 1; }
+  if cmp -s "$tmp" "$dir/server.toml"; then rm -f -- "$tmp"; return 0; fi
+  mv -f -- "$tmp" "$dir/server.toml" || { rm -f -- "$tmp"; return 1; }
+}
+
+otter_refresh_node() {
+  local tag="$1" dir sni name profile
+  dir="$(otter_node_dir "$tag")"
+  sni="$(node_value "$tag" tls_server)" || return 1
+  [ -f "$dir/invitation.json" ] && [ ! -L "$dir/invitation.json" ] &&
+    [ -f "$dir/server.crt" ] && [ -f "$dir/server.key" ] || return 1
+  jq -e 'type=="object" and (.server|type=="string" and length>0) and
+    (.server_name|type=="string" and length>0) and (.token|type=="string" and length>0) and
+    (.certificate|type=="string" and length>0)' "$dir/invitation.json" >/dev/null || return 1
+  # Existing invitations own their explicit display name; old metadata supplies
+  # the migration label, with SNI as the final fallback.
+  name="$(jq -r '.name // empty' "$dir/invitation.json" 2>/dev/null)" || name=''
+  [ -n "$name" ] || name="$(node_value "$tag" name)" || return 1
+  name="$(otter_trim_name "$name")"
+  [ -n "$name" ] || name="$sni"
+  profile="$(otter_quic_window_profile)" || return 1
+  otter_refresh_server_windows "$dir" "$profile" || return 1
+  local tmp
+  tmp="$(mktemp "$dir/invitation.json.XXXXXX")" || return 1
+  if ! jq -c --arg name "$name" '. + {name:$name}' "$dir/invitation.json" >"$tmp"; then
+    rm -f -- "$tmp"; return 1
+  fi
+  chmod 0600 "$tmp" || { rm -f -- "$tmp"; return 1; }
+  mv -f -- "$tmp" "$dir/invitation.json" || { rm -f -- "$tmp"; return 1; }
+  tmp="$(mktemp "$dir/link.txt.XXXXXX")" || return 1
+  if ! otter_link_from_invitation "$dir" >"$tmp"; then rm -f -- "$tmp"; return 1; fi
+  chmod 0600 "$tmp" || { rm -f -- "$tmp"; return 1; }
+  mv -f -- "$tmp" "$dir/link.txt" || { rm -f -- "$tmp"; return 1; }
+}
+
 otter_sync_all() {
-  local tag tags rc=0
+  local tag tags rc=0 installed=0
   tags="$(iter_node_tags)" || return 1
   while IFS= read -r tag; do
     [ -n "$tag" ] || continue
     [ "$(node_value "$tag" protocol 2>/dev/null || true)" = "otter" ] || continue
+    if [ "$installed" = 0 ]; then otter_install_binary || return 1; installed=1; fi
+    otter_refresh_node "$tag" || { print_err "Otter 配置升级失败：$tag"; rc=1; continue; }
     otter_start_node "$tag" || { print_err "Otter 侧车未就绪：$tag"; rc=1; }
   done <<<"$tags"
   return "$rc"
@@ -613,7 +781,7 @@ otter_prepare_node() {
     print_warn "$(otter_platform_reason)；本机跳过 Otter，其余节点不受影响。"
     return 1
   fi
-  local tag="$1" port="$2" sni="$3" advertise="$4" quic="$5" token="$6"
+  local tag="$1" port="$2" sni="$3" advertise="$4" quic="$5" token="$6" name="${7:-}" profile="${8:-}"
   local dir
   dir="$(otter_node_dir "$tag")"
   mkdir -p "$dir" || return 1
@@ -624,9 +792,9 @@ otter_prepare_node() {
   if [ ! -f "$dir/server.crt" ] || [ ! -f "$dir/server.key" ]; then
     otter_generate_cert "$dir" "$sni" || return 1
   fi
-  otter_write_server_toml "$dir" "$port" "$token" "$quic" || return 1
-  otter_write_invitation "$dir" "$advertise" "$sni" "$token" "$quic" || return 1
-  otter_link_from_invitation "$dir" "$sni" >"$dir/link.txt" || return 1
+  otter_write_server_toml "$dir" "$port" "$token" "$quic" "$profile" || return 1
+  otter_write_invitation "$dir" "$advertise" "$sni" "$token" "$quic" "$name" || return 1
+  otter_link_from_invitation "$dir" >"$dir/link.txt" || return 1
   chmod 600 "$dir/link.txt" 2>/dev/null || true
   printf '%s\n' "$token" >"$dir/token" || return 1
   chmod 600 "$dir/token" 2>/dev/null || true

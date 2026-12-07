@@ -419,28 +419,65 @@ sub_build_file() {
   return 0
 }
 
-# SEC-01/BUG-10：确认 PID 确实是本实例的静态服务（darkhttpd/python http.server）
-# 且仍监听我们的 loopback 端口，避免 PID 复用误杀或把旧服务当成已启动。
-sub_http_process_ok() {
-  local pid="$1" port="$2" cmdline=""
-  [ -n "${pid}" ] || return 1
+# SEC-01/BUG-10: Match the executable and complete argv, including loopback,
+# port and document root. The old private root is recognized only for cleanup.
+sub_http_process_kind() {
+  local pid="$1" port="$2" arg role expected_exe actual_exe public_dir private_dir
+  local -a args=()
+  [[ "${pid}" =~ ^[0-9]+$ ]] && [ -n "${port}" ] || return 1
   kill -0 "${pid}" 2>/dev/null || return 1
-  if [ -d /proc ]; then
-    cmdline="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
-    case "${cmdline}" in
-    *darkhttpd* | *http.server*) ;;
-    *) return 1 ;;
-    esac
-    case "${cmdline}" in
-    *"${port}"*) ;;
-    *) return 1 ;;
-    esac
+  [ -r "/proc/${pid}/cmdline" ] && [ -e "/proc/${pid}/exe" ] || return 1
+  while IFS= read -r -d '' arg; do args+=("${arg}"); done <"/proc/${pid}/cmdline"
+  [ "${#args[@]}" -gt 0 ] || return 1
+
+  case "${args[0]}" in
+  darkhttpd)
+    role=darkhttpd
+    [ "${#args[@]}" -eq 6 ] && [ "${args[2]}" = --port ] && [ "${args[3]}" = "${port}" ] &&
+      [ "${args[4]}" = --addr ] && [ "${args[5]}" = 127.0.0.1 ] || return 1
+    ;;
+  python3)
+    role=python3
+    [ "${#args[@]}" -eq 8 ] && [ "${args[1]}" = -m ] && [ "${args[2]}" = http.server ] &&
+      [ "${args[3]}" = "${port}" ] && [ "${args[4]}" = --bind ] &&
+      [ "${args[5]}" = 127.0.0.1 ] && [ "${args[6]}" = --directory ] || return 1
+    ;;
+  *) return 1 ;;
+  esac
+
+  expected_exe="$(command -v "${role}" 2>/dev/null || true)"
+  [ -n "${expected_exe}" ] || return 1
+  expected_exe="$(readlink -f -- "${expected_exe}" 2>/dev/null || true)"
+  actual_exe="$(readlink -f -- "/proc/${pid}/exe" 2>/dev/null || true)"
+  [ -n "${expected_exe}" ] && [ "${expected_exe}" = "${actual_exe}" ] || return 1
+
+  public_dir="$(sub_public_dir)"
+  private_dir="$(sub_dir)"
+  if [ "${role}" = darkhttpd ]; then
+    [ "${args[1]}" = "${public_dir}" ] && { printf public; return 0; }
+    [ "${args[1]}" = "${private_dir}" ] && { printf legacy; return 0; }
+  else
+    [ "${args[7]}" = "${public_dir}" ] && { printf public; return 0; }
+    [ "${args[7]}" = "${private_dir}" ] && { printf legacy; return 0; }
   fi
-  return 0
+  return 1
+}
+
+sub_http_process_ok() {
+  [ "$(sub_http_process_kind "$1" "$2" 2>/dev/null || true)" = public ]
+}
+
+_sub_http_stop_verified() {
+  local pid="$1" port="$2" kind birth
+  birth="$(managed_proc_birth "${pid}")" || return 1
+  kind="$(sub_http_process_kind "${pid}" "${port}" 2>/dev/null || true)"
+  case "${kind}" in public | legacy) ;; *) return 1 ;; esac
+  [ "$(managed_proc_birth "${pid}" 2>/dev/null || true)" = "${birth}" ] || return 0
+  managed_pid_stop "${pid}" "${birth}"
 }
 
 sub_http_start() {
-  local dir pub port log pid_file pid
+  local dir pub port log pid_file pid kind
   dir="$(sub_dir)"
   pub="$(sub_public_dir)"
   port="$(sub_local_port)"
@@ -455,11 +492,17 @@ sub_http_start() {
   chmod 600 "${pub}/index.html"
 
   pid="$(read_pid_file "${pid_file}" 2>/dev/null || true)"
-  if sub_http_process_ok "${pid}" "${port}"; then
+  kind="$(sub_http_process_kind "${pid}" "${port}" 2>/dev/null || true)"
+  if [ "${kind}" = public ]; then
     return 0
   fi
-  # 旧实例（含上一版本把整个 sub/ 目录暴露出去的进程）先停掉，再以 public 根启动
-  [ -n "${pid}" ] && kill_pid_file "${pid_file}" "" >/dev/null 2>&1 || true
+  # Only a verified legacy private-root server may be stopped during migration.
+  if [ -n "${pid}" ]; then
+    case "${kind}" in
+    legacy) _sub_http_stop_verified "${pid}" "${port}" >/dev/null 2>&1 || true ;;
+    *) rm -f "${pid_file}" ;;
+    esac
+  fi
 
   if ! command_exists darkhttpd && command_exists apk; then
     apk add --no-cache darkhttpd >/dev/null 2>&1 || true
@@ -492,8 +535,54 @@ sub_http_start() {
   return 0
 }
 
+sub_tunnel_process_ok() {
+  local pid="$1" port="$2"
+  local -a proc_argv=()
+  [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+  managed_proc_birth "${pid}" >/dev/null || return 1
+  managed_proc_exe "${pid}" "${CLOUDFLARED_BIN}" || return 1
+  managed_proc_argv "${pid}" || return 1
+  [ "${#proc_argv[@]}" -eq 7 ] &&
+    [ "${proc_argv[1]}" = tunnel ] &&
+    [ "${proc_argv[2]}" = --no-autoupdate ] &&
+    [ "${proc_argv[3]}" = --protocol ] &&
+    [ "${proc_argv[4]}" = http2 ] &&
+    [ "${proc_argv[5]}" = --url ] &&
+    [ "${proc_argv[6]}" = "http://127.0.0.1:${port}" ] || return 1
+  managed_proc_log "${pid}" "$(sub_tunnel_log)"
+}
+
+sub_tunnel_url_current() {
+  local log domain url
+  log="$(sub_tunnel_log)"
+  grep -qF 'Registered tunnel connection' "${log}" || return 1
+  domain="$(parse_trycloudflare_domain "${log}" 2>/dev/null || true)"
+  [ -n "${domain}" ] || return 1
+  url="$(cat "$(sub_url_file)" 2>/dev/null || true)"
+  [ "${url}" = "https://${domain}/$(sub_token).txt" ]
+}
+
+_sub_tunnel_stop_verified() {
+  local pid="$1" port="$2" birth
+  birth="$(managed_proc_birth "${pid}")" || return 1
+  sub_tunnel_process_ok "${pid}" "${port}" || return 1
+  [ "$(managed_proc_birth "${pid}" 2>/dev/null || true)" = "${birth}" ] || return 0
+  managed_pid_stop "${pid}" "${birth}"
+}
+
+sub_tunnel_stop() {
+  local pid_file pid port
+  pid_file="$(sub_tunnel_pid_file)"
+  pid="$(read_pid_file "${pid_file}" 2>/dev/null || true)"
+  port="$(sub_local_port)"
+  if [ -n "${pid}" ]; then
+    _sub_tunnel_stop_verified "${pid}" "${port}" >/dev/null 2>&1 || true
+  fi
+  rm -f -- "${pid_file}"
+}
+
 sub_tunnel_start() {
-  local port log pid_file pid domain token url
+  local port log pid_file pid domain log_domain token url mem_limit
   port="$(sub_local_port)"
   log="$(sub_tunnel_log)"
   pid_file="$(sub_tunnel_pid_file)"
@@ -501,12 +590,13 @@ sub_tunnel_start() {
   ensure_dir_mode "${RUNTIME_DIR}" 700
 
   pid="$(read_pid_file "${pid_file}" 2>/dev/null || true)"
-  if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null && [ -s "$(sub_url_file)" ]; then
+  if [ -n "${pid}" ] && sub_tunnel_process_ok "${pid}" "${port}" && sub_tunnel_url_current; then
     return 0
   fi
   if [ -n "${pid}" ]; then
-    kill_pid_file "${pid_file}" "${CLOUDFLARED_BIN}" >/dev/null 2>&1 || true
+    _sub_tunnel_stop_verified "${pid}" "${port}" >/dev/null 2>&1 || true
   fi
+  rm -f -- "${pid_file}" "$(sub_url_file)"
 
   if [ ! -x "${CLOUDFLARED_BIN}" ]; then
     install_cloudflared_bin || return 1
@@ -514,9 +604,12 @@ sub_tunnel_start() {
 
   : >"${log}"
   chmod 600 "${log}"
+  mem_limit="$(go_mem_limit_value argo 2>/dev/null || true)"
   (
     close_inherited_lock_fd || exit 1
     trap '' HUP
+    [ -z "${mem_limit}" ] || export GOMEMLIMIT="${mem_limit}"
+    export GOGC="$(go_gc_value "${mem_limit}")"
     exec "${CLOUDFLARED_BIN}" tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:${port}"
   ) >>"${log}" 2>&1 </dev/null &
   pid=$!
@@ -524,8 +617,10 @@ sub_tunnel_start() {
   # 订阅隧道只用于测试分发，域名出现在 cloudflared 日志即可；跳过 DoH
   # 发布核验，避免弱网/NAT DNS 与 Bash 子 shell wait 组合卡住。
   domain="$(XM_ARGO_SKIP_DNS_VERIFY=1 wait_for_trycloudflare_domain_verified "${log}" 60 1 "${pid}" || true)"
-  if [ -z "${domain}" ]; then
-    kill_pid_file "${pid_file}" "${CLOUDFLARED_BIN}" >/dev/null 2>&1 || true
+  log_domain="$(parse_trycloudflare_domain "${log}" 2>/dev/null || true)"
+  if [ -z "${domain}" ] || [ "${domain}" != "${log_domain}" ] || ! sub_tunnel_process_ok "${pid}" "${port}"; then
+    _sub_tunnel_stop_verified "${pid}" "${port}" >/dev/null 2>&1 || true
+    rm -f -- "${pid_file}"
     print_err "订阅临时隧道启动失败，日志：${log}"
     return 1
   fi
@@ -567,17 +662,22 @@ sub_start_locked() {
   return 0
 }
 
-sub_stop() {
-  # 只停本实例记录在案的进程（PID 文件 + 命令行/端口核验），不做全机 pkill。
-  local pid port
-  pid="$(read_pid_file "$(sub_http_pid_file)" 2>/dev/null || true)"
+sub_http_stop() {
+  local pid port kind pid_file
+  pid_file="$(sub_http_pid_file)"
+  pid="$(read_pid_file "${pid_file}" 2>/dev/null || true)"
   port="$(sub_local_port)"
-  if sub_http_process_ok "${pid}" "${port}"; then
-    kill_pid_file "$(sub_http_pid_file)" "" >/dev/null 2>&1 || true
-  else
-    rm -f "$(sub_http_pid_file)"
-  fi
-  kill_pid_file "$(sub_tunnel_pid_file)" "${CLOUDFLARED_BIN}" >/dev/null 2>&1 || true
+  kind="$(sub_http_process_kind "${pid}" "${port}" 2>/dev/null || true)"
+  case "${kind}" in
+  public | legacy) _sub_http_stop_verified "${pid}" "${port}" >/dev/null 2>&1 || true ;;
+  esac
+  rm -f "${pid_file}"
+}
+
+sub_stop() {
+  # 只停本实例记录在案的进程，不做全机 pkill。
+  sub_http_stop
+  sub_tunnel_stop
   rm -f "$(sub_url_file)"
 }
 
@@ -592,7 +692,10 @@ sub_url() {
     cat "$(sub_url_file)"
     return 0
   fi
-  if [ ! -s "$(sub_url_file)" ] || ! kill -0 "$(read_pid_file "$(sub_tunnel_pid_file)" 2>/dev/null || echo 0)" 2>/dev/null; then
+  local pid port
+  pid="$(read_pid_file "$(sub_tunnel_pid_file)" 2>/dev/null || true)"
+  port="$(sub_local_port)"
+  if [ -z "${pid}" ] || ! sub_tunnel_process_ok "${pid}" "${port}" || ! sub_tunnel_url_current; then
     sub_start >/dev/null 2>&1 || {
       print_err "订阅链接启动失败。"
       return 1

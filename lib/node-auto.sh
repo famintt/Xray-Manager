@@ -227,11 +227,12 @@ auto_add_tuic() {
 
 auto_add_otter() {
   local port="$1"
-  local tag name sni quic advertise host token node_json secret_json
+  local tag node_name sni quic advertise host token node_json secret_json profile
   tag="$(generate_tag "otter")"
-  name="$(node_display_name "Otter")"
   sni="$(env_var "ot_sni")"
   [ -n "$sni" ] || sni="${OTTER_DEFAULT_SNI}"
+  node_name="$(otter_resolve_node_name "$sni" "${ENV_NAME:-}")" || return 1
+  profile="$(otter_quic_window_profile)" || return 1
   quic="$(env_var "ot_quic")"
   case "${quic,,}" in
   0 | off | false | no | tcp) quic=0 ;;
@@ -246,13 +247,14 @@ auto_add_otter() {
       print_err "无法确定 otter 的公网地址，请设置 server_ip 或 ot_advertise。"
       return 1
     fi
+    if [[ "$host" == *:* ]] && [[ "$host" != \[*\] ]]; then host="[$host]"; fi
     advertise="${host}:${port}"
   fi
   token="$(otter_new_token)"
-  otter_prepare_node "$tag" "$port" "$sni" "$advertise" "$quic" "$token" || return 1
+  otter_prepare_node "$tag" "$port" "$sni" "$advertise" "$quic" "$token" "$node_name" "$profile" || return 1
   node_json="$(jq -n \
     --arg protocol "otter" \
-    --arg name "$name" \
+    --arg name "$node_name" \
     --argjson port "$port" \
     --arg tls_server "$sni" \
     --arg otter_advertise "$advertise" \
@@ -266,7 +268,7 @@ auto_add_otter() {
     }')"
   secret_json="$(jq -n --arg password "$token" '{ password: $password }')"
   auto_save_node "$tag" "$node_json" "$secret_json"
-  print_ok "已写入节点：${name} | 端口: ${port} | UDP(QUIC): ${quic}"
+  print_ok "已写入节点：${node_name} | 端口: ${port} | UDP(QUIC): ${quic}"
 }
 auto_add_hy2() {
   local port="$1" tag uuid password cert_bundle cert_mode cert_file key_file node_json secret_json
@@ -376,7 +378,7 @@ auto_install() {
   AUTO_REALITY_PUBLIC="$(manager_env_or_setting "reality_public" "")"
 
   local _key _val
-  for _key in go_gc net_tune mem_high_mb mem_max_mb server_ip direct_host reality_private reality_public debug_flag; do
+  for _key in go_gc net_tune mem_high_mb mem_max_mb server_ip direct_host reality_private reality_public debug_flag tuic_zero_rtt ot_quic_window; do
     _val="$(env_var "$_key")"
     [ -n "${_val}" ] && set_setting "$_key" "$_val"
   done

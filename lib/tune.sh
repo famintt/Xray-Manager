@@ -24,6 +24,22 @@ go_gc_requested() {
   return 1
 }
 
+go_gc_value() {
+  local limit="${1:-}" mb
+  # Every caller has already computed its role's GOMEMLIMIT. Keep this policy
+  # in step with that pool instead of re-probing cgroups for each environment.
+  if [[ "${limit}" =~ ^([1-9][0-9]{0,8})MiB$ ]]; then
+    mb="${BASH_REMATCH[1]}"
+    if go_gc_requested; then printf 'off'
+    elif [ "${mb}" -lt 128 ]; then printf '50'
+    else printf '100'; fi
+  else
+    # Disabling collection without a finite memory limit permits unbounded
+    # growth. An unknown budget keeps the Go runtime's standard target.
+    printf '100'
+  fi
+}
+
 net_tune_requested() {
   case "$(manager_env_or_setting "net_tune")" in
   1 | on | yes | true) return 0 ;;
@@ -36,18 +52,29 @@ net_tune_number() {
   local default="$2"
   local value
   value="$(manager_env_or_setting "${key}" "")"
-  if [[ "${value}" =~ ^[0-9]+$ ]] && [ "${value}" -gt 0 ]; then
-    printf '%s' "${value}"
-  else
-    printf '%s' "${default}"
+  if [[ "${value}" =~ ^[0-9]+$ ]]; then
+    value="${value#"${value%%[!0]*}"}"
+    if [ -n "${value}" ]; then printf '%s' "${value}"; return 0; fi
   fi
+  printf '%s' "${default}"
 }
 
 net_tune_mem_kb() {
   local value="${NET_TUNE_MEM_KB:-}"
-  if [[ "${value}" =~ ^[0-9]+$ ]] && [ "${value}" -gt 0 ]; then
-    printf '%s' "${value}"
-    return 0
+  if [[ "${value}" =~ ^[0-9]+$ ]]; then
+    # Strip leading zeroes before the result is used in Bash arithmetic;
+    # otherwise values such as 000512000 can be interpreted as octal.
+    value="${value#"${value%%[!0]*}"}"
+    if [ -n "${value}" ]; then printf '%s' "${value}"; return 0; fi
+  fi
+  # Reuse the shared cgroup-aware hard capacity when available. A host's RAM
+  # can be far larger than the container that owns these socket allocations.
+  if declare -F effective_memory_kb >/dev/null; then
+    value="$(effective_memory_kb 2>/dev/null || true)"
+    if [[ "${value}" =~ ^[0-9]+$ ]]; then
+      value="${value#"${value%%[!0]*}"}"
+      if [ -n "${value}" ]; then printf '%s' "${value}"; return 0; fi
+    fi
   fi
   awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || printf '0'
 }
@@ -55,12 +82,20 @@ net_tune_mem_kb() {
 net_tune_buffer_mb() {
   local value mem_kb
   value="$(manager_env_or_setting "net_tune_buffer_mb" "")"
-  if [[ "${value}" =~ ^[0-9]+$ ]] && [ "${value}" -gt 0 ]; then
-    printf '%s' "${value}"
-    return 0
+  if [[ "${value}" =~ ^[0-9]+$ ]]; then
+    value="${value#"${value%%[!0]*}"}"
+    if [ -n "${value}" ]; then
+      # net.core.{r,w}mem_max is a signed-int sysctl on supported kernels.
+      # Keep byte conversion in range while preserving all valid prior values.
+      if [ "${#value}" -gt 4 ] || { [ "${#value}" -eq 4 ] && [ "${value}" -gt 2047 ]; }; then value=2047; fi
+      printf '%s' "${value}"
+      return 0
+    fi
   fi
   mem_kb="$(net_tune_mem_kb)"
-  if [[ "${mem_kb}" =~ ^[0-9]+$ ]] && [ "${mem_kb}" -lt "${NET_TUNE_BUFFER_THRESHOLD_KB}" ]; then
+  if [[ "${mem_kb}" =~ ^[0-9]+$ ]] &&
+     { [ "${#mem_kb}" -lt "${#NET_TUNE_BUFFER_THRESHOLD_KB}" ] ||
+       { [ "${#mem_kb}" -eq "${#NET_TUNE_BUFFER_THRESHOLD_KB}" ] && [ "${mem_kb}" -lt "${NET_TUNE_BUFFER_THRESHOLD_KB}" ]; }; }; then
     printf '%s' "${NET_TUNE_BUFFER_SMALL_MB}"
   else
     printf '%s' "${NET_TUNE_BUFFER_LARGE_MB}"
@@ -71,14 +106,23 @@ net_tune_buffer_mb() {
 net_tune_tcp_mem_pages() {
   local mem_kb page_size pages max_pages cap_pages floor_pages low pressure
   mem_kb="$(net_tune_mem_kb)"
-  [[ "${mem_kb}" =~ ^[0-9]+$ ]] && [ "${mem_kb}" -gt 0 ] || mem_kb=262144
+  [[ "${mem_kb}" =~ ^[0-9]+$ ]] || mem_kb=262144
+  mem_kb="${mem_kb#"${mem_kb%%[!0]*}"}"
+  [ -n "${mem_kb}" ] || mem_kb=262144
   page_size="$(getconf PAGESIZE 2>/dev/null || printf '4096')"
   [[ "${page_size}" =~ ^[0-9]+$ ]] && [ "${page_size}" -gt 0 ] || page_size=4096
-  pages=$((mem_kb * 1024 / page_size))
-  [ "${pages}" -gt 0 ] || pages=262144
-  max_pages=$((pages / 4))
   cap_pages=$((NET_TUNE_TCP_MEM_MAX_CAP_BYTES / page_size))
   floor_pages=$((16 * 1024 * 1024 / page_size))
+  # At 512 MiB of RAM the configured one-quarter TCP budget reaches its cap.
+  # Compare before multiplying so bogus/extreme memory overrides cannot wrap
+  # Bash's signed arithmetic; ordinary values retain the same page formula.
+  if [ "${#mem_kb}" -gt 6 ] || { [ "${#mem_kb}" -eq 6 ] && [ "${mem_kb}" -ge 524288 ]; }; then
+    max_pages="${cap_pages}"
+  else
+    pages=$((10#${mem_kb} * 1024 / page_size))
+    [ "${pages}" -gt 0 ] || pages=262144
+    max_pages=$((pages / 4))
+  fi
   [ "${max_pages}" -gt "${cap_pages}" ] && max_pages="${cap_pages}"
   [ "${max_pages}" -lt "${floor_pages}" ] && max_pages="${floor_pages}"
   low=$((max_pages / 4))
@@ -126,6 +170,9 @@ net_tune_state_file() { printf '%s/state.json' "$(net_tune_state_dir)"; }
 net_tune_state_prepare() {
   local dir path owner mode
   dir="$(net_tune_state_dir)"; path="$dir"
+  # A relative single-component path can make dirname return itself forever.
+  # The default and all supported overrides are absolute state locations.
+  [[ "$dir" == /* ]] || return 1
   while [ "$path" != / ]; do
     [ ! -L "$path" ] || return 1
     path="$(dirname "$path")"
@@ -197,8 +244,10 @@ net_tune_plan_entries() {
   local -a entries=(
     net.core.wmem_max "$NET_TUNE_TCP_WMEM_MAX" net.core.rmem_max "$NET_TUNE_TCP_RMEM_MAX"
     net.core.wmem_default "$NET_TUNE_SOCKET_DEFAULT_BYTES" net.core.rmem_default "$NET_TUNE_SOCKET_DEFAULT_BYTES"
+    net.core.default_qdisc fq
     net.ipv4.tcp_wmem "4096 $NET_TUNE_SOCKET_DEFAULT_BYTES $NET_TUNE_TCP_WMEM_MAX"
     net.ipv4.tcp_rmem "4096 $NET_TUNE_SOCKET_DEFAULT_BYTES $NET_TUNE_TCP_RMEM_MAX"
+    net.ipv4.udp_wmem_min 16384 net.ipv4.udp_rmem_min 16384
     net.ipv4.tcp_mem "$NET_TUNE_TCP_MEM" net.ipv4.tcp_limit_output_bytes "$NET_TUNE_TCP_LIMIT_OUTPUT_BYTES"
     net.core.netdev_max_backlog 8192 net.core.somaxconn 4096 net.ipv4.tcp_max_syn_backlog 8192
     net.ipv4.tcp_fastopen 3 net.ipv4.tcp_mtu_probing 1 net.ipv4.tcp_tw_reuse 1

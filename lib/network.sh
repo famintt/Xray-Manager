@@ -200,64 +200,79 @@ tcp_probeable_protocol() {
 
 # P2：当前 TCP 可探活节点数量（无节点或无 TCP 类节点时输出 0）。
 tcp_probeable_node_count() {
-  local tag protocol cnt=0
+  local tag protocol _port _argo cnt=0
   [ -f "${NODES_FILE}" ] || {
     printf '0'
     return 0
   }
-  while IFS= read -r tag; do
+  while IFS=$'\t' read -r tag protocol _port _argo; do
     [ -n "${tag}" ] || continue
-    protocol="$(node_value "$tag" "protocol")"
     if tcp_probeable_protocol "${protocol}"; then
       cnt=$((cnt + 1))
     fi
-  done < <(iter_node_tags)
+  done < <(node_meta_bulk)
   printf '%s' "${cnt}"
 }
 
-any_node_port_alive() {
-  local tag port protocol _status=1
+_probe_tcp_ports_parallel() {
+  local timeout_s="$1" port job found=1
+  shift
   local -a jobs=()
+  for port in "$@"; do
+    probe_tcp_port "127.0.0.1" "${port}" "${timeout_s}" &
+    jobs+=("$!")
+  done
+  # Reap every child even when an earlier probe succeeds; leaving the rest
+  # behind accumulates timeout/bash processes across repeated watchdog runs.
+  for job in "${jobs[@]}"; do
+    wait "${job}" 2>/dev/null && found=0 || true
+  done
+  [ "${found}" = 0 ]
+}
+
+any_node_port_alive() {
+  local tag port protocol _argo parallel_limit probe_timeout
+  local -a ports=()
   [ -f "${NODES_FILE}" ] || return 1
   if [ "${XM_PROBE_PARALLEL:-1}" = "1" ]; then
-    # A2：全节点端口并行探活，任一成功即判定存活；
-    # 10 个死节点从串行 ≈20s 降到 ≈XM_PROBE_TIMEOUT_S（默认 2s）。
-    # P2：仅探 TCP 类协议，hy2/tuic 纯 UDP 节点一律跳过（TCP 探活不适用）。
-    while IFS= read -r tag; do
-      [ -n "${tag}" ] || continue
-      protocol="$(node_value "$tag" "protocol" 2>/dev/null || true)"
-      if ! tcp_probeable_protocol "${protocol}"; then
-        continue
-      fi
-      port="$(node_value "$tag" "port" 2>/dev/null || true)"
-      [ -n "${port}" ] || continue
-      probe_tcp_port "127.0.0.1" "${port}" "${XM_PROBE_TIMEOUT_S:-2}" &
-      jobs+=("$!")
-    done < <(iter_node_tags)
-    if [ "${#jobs[@]}" -eq 0 ]; then
-      return 1
+    # Probe in bounded batches. The default covers typical installs in one
+    # wave, while XM_PROBE_MAX_PARALLEL can tune the process/fd budget.
+    parallel_limit="${XM_PROBE_MAX_PARALLEL:-16}"
+    if [[ "${parallel_limit}" =~ ^[0-9]+$ ]]; then
+      parallel_limit="${parallel_limit#"${parallel_limit%%[!0]*}"}"
+    else
+      parallel_limit=16
     fi
-    for job in "${jobs[@]}"; do
-      if wait "${job}" 2>/dev/null; then
-        _status=0
-        break
+    if [ -z "${parallel_limit}" ] || [ "${#parallel_limit}" -gt 2 ] || [ "${parallel_limit}" -eq 0 ]; then
+      parallel_limit=16
+    elif [ "${parallel_limit}" -gt 64 ]; then
+      parallel_limit=64
+    fi
+    probe_timeout="${XM_PROBE_TIMEOUT_S:-2}"
+    if ! [[ "${probe_timeout}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] ||
+       ! [[ "${probe_timeout}" =~ [1-9] ]]; then
+      probe_timeout=2
+    fi
+
+    while IFS=$'\t' read -r tag protocol port _argo; do
+      [ -n "${tag}" ] || continue
+      tcp_probeable_protocol "${protocol}" || continue
+      [[ "${port}" =~ ^[0-9]{1,5}$ ]] && [ "${port}" -ge 1 ] && [ "${port}" -le 65535 ] || continue
+      ports+=("${port}")
+      if [ "${#ports[@]}" -ge "${parallel_limit}" ]; then
+        _probe_tcp_ports_parallel "${probe_timeout}" "${ports[@]}" && return 0
+        ports=()
       fi
-    done
-    [ "${_status}" = 0 ] && return 0
+    done < <(node_meta_bulk)
+    [ "${#ports[@]}" -gt 0 ] && _probe_tcp_ports_parallel "${probe_timeout}" "${ports[@]}" && return 0
     return 1
   fi
-  while IFS= read -r tag; do
+  while IFS=$'\t' read -r tag protocol port _argo; do
     [ -n "${tag}" ] || continue
-    protocol="$(node_value "$tag" "protocol" 2>/dev/null || true)"
-    if ! tcp_probeable_protocol "${protocol}"; then
-      continue
-    fi
-    port="$(node_value "$tag" "port" 2>/dev/null || true)"
-    [ -n "${port}" ] || continue
-    if probe_tcp_port "127.0.0.1" "${port}" "${XM_PROBE_TIMEOUT_S:-2}"; then
-      return 0
-    fi
-  done < <(iter_node_tags)
+    tcp_probeable_protocol "${protocol}" || continue
+    [[ "${port}" =~ ^[0-9]{1,5}$ ]] && [ "${port}" -ge 1 ] && [ "${port}" -le 65535 ] || continue
+    if probe_tcp_port "127.0.0.1" "${port}" "${XM_PROBE_TIMEOUT_S:-2}"; then return 0; fi
+  done < <(node_meta_bulk)
   return 1
 }
 
@@ -329,21 +344,19 @@ udp_port_binding_alive() {
 
 # 5.2：任意 UDP 端口是否已绑定（tuic-v5/hy2）。全部未绑定则判定数据面假活。
 any_udp_port_bound() {
-  local tag port protocol found=0
+  local tag port protocol _argo found=0
   [ -f "${NODES_FILE}" ] || return 1
-  while IFS= read -r tag; do
+  while IFS=$'\t' read -r tag protocol port _argo; do
     [ -n "${tag}" ] || continue
-    protocol="$(node_value "$tag" "protocol" 2>/dev/null || true)"
     if ! udp_probeable_protocol "${protocol}"; then
       continue
     fi
-    port="$(node_value "$tag" "port" 2>/dev/null || true)"
     [ -n "${port}" ] || continue
     if udp_port_binding_alive "${port}"; then
       found=1
       break
     fi
-  done < <(iter_node_tags)
+  done < <(node_meta_bulk)
   [ "${found}" = 1 ] && return 0
   return 1
 }

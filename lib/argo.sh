@@ -432,6 +432,7 @@ launch_cloudflared() {
   [ -z "${token}" ] || env_prefix+=(TUNNEL_TOKEN="${token}")
   mem_limit="$(go_mem_limit_value argo 2>/dev/null || true)"
   [ -z "${mem_limit}" ] || env_prefix+=(GOMEMLIMIT="${mem_limit}")
+  env_prefix+=(GOGC="$(go_gc_value "${mem_limit}")")
   args+=("$@")
   (
     close_inherited_lock_fd

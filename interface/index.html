@@ -246,6 +246,18 @@
           <div class="pitem"><label>Otter <span class="pill">otpt</span></label><input type="text" class="port-input" id="otpt" placeholder="如 24444（侧车进程，需 otter-client 导入）" inputmode="numeric"></div>
         </div>
         <div class="row">
+          <label>Otter 显示名称 <span class="pill">ot_name</span></label>
+          <input type="text" id="ot_name" placeholder="可选；留空时使用节点名称或 SNI">
+        </div>
+        <div class="row">
+          <label>Otter QUIC 窗口 <span class="pill">ot_quic_window</span></label>
+          <select id="ot_quic_window">
+            <option value="" selected>自动按内存选择（默认）</option>
+            <option value="default">default · 8 / 32 / 16 MiB</option>
+            <option value="high">high · 16 / 64 / 32 MiB</option>
+          </select>
+        </div>
+        <div class="row">
           <label>XHTTP 模式 <span class="pill">XM_XHTTP_MODE</span></label>
           <div class="ctl">
             <select id="xhttp_mode" class="has-hint">
@@ -449,6 +461,13 @@
           </div>
         </div>
         <div id="advanced-net-extra" style="display:none">
+        <div class="row">
+          <label>TUIC 会话恢复 <span class="pill">tuic_zero_rtt</span></label>
+          <select id="tuic_zero_rtt">
+            <option value="0" selected>0 · 关闭早期数据（默认）</option>
+            <option value="1">1 · 允许 0-RTT（客户端需兼容，可重放早期数据）</option>
+          </select>
+        </div>
         <div class="row">
           <label>网络内核调优 <span class="pill">net_tune</span></label>
           <select id="net_tune">
@@ -900,6 +919,10 @@
     if (val('tupt')) {
       strEnv('tu_sni', 'tu_sni', envs);
     }
+    if (val('otpt')) {
+      strEnv('ot_name', 'ot_name', envs);
+      strEnv('ot_quic_window', 'ot_quic_window', envs);
+    }
     if (argoOn) {
       numEnv('argo_pt', 'argo_pt', envs);
       envs.push(['argo', "'vlpt'"]);
@@ -914,6 +937,7 @@
     // 高级网络设置
     if (val('advanced-net') === 'on') {
       if (val('net_tune') === '1') envs.push(['net_tune', "'1'"]);
+      if (val('tupt')) envs.push(['tuic_zero_rtt', qv(val('tuic_zero_rtt') || '0')]);
       strEnv('dns_servers', 'dns_servers', envs);
       strEnv('server_ip', 'server_ip', envs);
       strEnv('direct_host', 'direct_host', envs);
@@ -1054,7 +1078,7 @@
     if (vars.sub === '1') {
       var subm = $id('sub-mode'); if (subm) subm.value = vars.sub_mode === 'substore' ? 'substore' : 'on';
     }
-    if (vars.net_tune === '1' || vars.dns_servers || vars.server_ip || vars.direct_host || vars.debug_flag === '1') {
+    if (vars.net_tune === '1' || vars.tuic_zero_rtt !== undefined || vars.dns_servers || vars.server_ip || vars.direct_host || vars.debug_flag === '1') {
       var adv = $id('advanced-net'); if (adv) adv.value = 'on';
     }
     if (vars.reality_private || vars.reality_public) {
@@ -1062,13 +1086,13 @@
     }
     syncArgo(); syncCert(); syncWs(); syncMtp(); syncReality(); syncAdvanced(); syncSub(); syncAction(); syncForm();
     var map = {
-      vlrt: 'vlrt', xrpt: 'xrpt', grpt: 'grpt', tupt: 'tupt', hypt: 'hypt', otpt: 'otpt', XM_XHTTP_MODE: 'xhttp_mode',
+      vlrt: 'vlrt', xrpt: 'xrpt', grpt: 'grpt', tupt: 'tupt', hypt: 'hypt', otpt: 'otpt', ot_name: 'ot_name', ot_quic_window: 'ot_quic_window', XM_XHTTP_MODE: 'xhttp_mode',
       wspt: 'wspt', xwpt: 'xwpt', gwpt: 'gwpt', cdn_host: 'cdn_host', cdn_port: 'cdn_port', ws_sni: 'ws_cdn_sni', xw_sni: 'ws_cdn_sni', gw_sni: 'ws_cdn_sni', ws_cdn_sni: 'ws_cdn_sni', cert: 'ws_cert_mode',
       argo_pt: 'argo_pt', argo_transport: 'argo_transport', argo_cdn_host: 'argo_cdn_host', argo_cdn_port: 'argo_cdn_port', endpoint_domain: 'agn', argo_token: 'agk',
       mtpt: 'mtpt', uuid: 'uuid', name: 'name', passwd: 'passwd',
       vl_sni: 'vl_sni', tu_sni: 'tu_sni', hy_sni: 'hy_sni',
       reality_private: 'reality-private', reality_public: 'reality-public',
-      net_tune: 'net_tune', dns_servers: 'dns_servers', server_ip: 'server_ip', direct_host: 'direct_host', debug_flag: 'debug_flag',
+      net_tune: 'net_tune', tuic_zero_rtt: 'tuic_zero_rtt', dns_servers: 'dns_servers', server_ip: 'server_ip', direct_host: 'direct_host', debug_flag: 'debug_flag',
       sub_domain: 'sub-domain', sub_token: 'sub-token', sub_report_token: 'sub-report-token', sub_read_token: 'sub-read-token',
       sub_machine: 'sub-machine', sub_shared_name: 'sub-shared-name', sub_collection: 'sub-collection', sub_api: 'sub-api', sub_target: 'sub-target'
     };

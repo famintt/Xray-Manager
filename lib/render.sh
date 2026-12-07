@@ -48,10 +48,20 @@ xhttp_positive_env() {
     printf '%s' "${default}"
     return 0
   fi
+  # Remove zero padding before integer comparisons and cap oversized values
+  # before Bash's fixed-width arithmetic/test parser sees them.
+  value="${value#"${value%%[!0]*}"}"
+  value="${value:-0}"
+  if [ "${#value}" -gt "${#max}" ]; then
+    printf '%s' "${max}"
+    return 0
+  fi
+  if [ "${value}" -gt "${max}" ]; then
+    printf '%s' "${max}"
+    return 0
+  fi
   if [ "${value}" -lt "${min}" ]; then
     printf '%s' "${min}"
-  elif [ "${value}" -gt "${max}" ]; then
-    printf '%s' "${max}"
   else
     printf '%s' "${value}"
   fi
@@ -110,22 +120,20 @@ _xray_sockopt_json() {
 # 测试可注入 XRAY_TOPOLOGY_ROWS（每行：tag<TAB>protocol<TAB>port<TAB>argo_mode）。
 # ---------------------------------------------------------------------------
 xray_topology_rows() {
-  local tag
   if [ -n "${XRAY_TOPOLOGY_ROWS:-}" ]; then
     printf '%s\n' "${XRAY_TOPOLOGY_ROWS}"
     return 0
   fi
-  while IFS= read -r tag; do
-    [ -n "${tag}" ] || continue
-    node_meta_array "${tag}" || continue
-    printf '%s\t%s\t%s\t%s\n' "${tag}" "${NODE_META[0]:-}" "${NODE_META[2]:-}" "${NODE_META[20]:-}"
-  done < <(iter_node_tags)
+  # This validation needs only protocol, port and Argo mode. Read all three
+  # from nodes.json in one jq process instead of reopening both JSON files for
+  # every node before render_config starts its per-node config generation.
+  node_meta_bulk
 }
 
 xray_protocol_supported() {
   case "$1" in
     vless-*) return 0 ;;
-    tuic-v5|hy2) return 0 ;;
+    tuic-v5|hy2|otter) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -139,7 +147,7 @@ xray_validate_topology() {
     [ -n "${tag}" ] || continue
     total=$((total + 1))
     if ! xray_protocol_supported "${protocol}"; then
-      print_err "拓扑校验：节点 ${tag} 的协议 ${protocol:-<空>} 不在支持列表（vless-*/tuic-v5/hy2）。"
+      print_err "拓扑校验：节点 ${tag} 的协议 ${protocol:-<空>} 不在支持列表（vless-*/tuic-v5/hy2/otter）。"
       failed=1
       continue
     fi

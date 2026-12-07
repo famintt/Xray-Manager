@@ -55,6 +55,7 @@ start_non_systemd_singbox() {
     print_warn "配置校验失败，已跳过 xray 重启。"
     return 0
   fi
+  stage_xray_data_plane_config || return 1
 
   rotate_log_file "${LOG_DIR}/xray.log" || true
   local mem_limit
@@ -63,15 +64,14 @@ start_non_systemd_singbox() {
   if [ -n "${mem_limit}" ]; then
     env_prefix+=(GOMEMLIMIT="${mem_limit}")
   fi
-  # P5：GOGC=off 在 standalone（无 systemd/openrc）场景同样生效
-  if go_gc_requested; then
-    env_prefix+=(GOGC="off")
-  fi
-  if [ "${#env_prefix[@]}" -gt 0 ]; then
-    nohup env "${env_prefix[@]}" "${XRAY_BIN}" run -c "${CONFIG_FILE}" >>"${LOG_DIR}/xray.log" 2>&1 </dev/null &
-  else
-    nohup "${XRAY_BIN}" run -c "${CONFIG_FILE}" >>"${LOG_DIR}/xray.log" 2>&1 </dev/null &
-  fi
+  env_prefix+=(GOGC="$(go_gc_value "${mem_limit}")")
+  (
+    trap '' HUP
+    close_inherited_lock_fd
+    [ "${#env_prefix[@]}" -eq 0 ] || export "${env_prefix[@]}"
+    cd "$DATA_PLANE_DIR" || exit 1
+    XM_BIND_LOW_PORT=1 run_data_plane "$XRAY_BIN" run -c "$DATA_PLANE_DIR/xray.json"
+  ) >>"${LOG_DIR}/xray.log" 2>&1 </dev/null &
   write_pid_file "${PID_FILE}" "$!"
 }
 

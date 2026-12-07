@@ -7,7 +7,7 @@ umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 LIB_SOURCE="${NET_TUNE_TEST_LIB:-$SCRIPT_DIR/../lib/tune.sh}"
-for dependency in bash jq sha256sum mktemp stat find sort xargs; do
+for dependency in bash jq sha256sum mktemp stat find sort xargs timeout; do
   command -v "$dependency" >/dev/null || { printf 'Missing dependency: %s\n' "$dependency" >&2; exit 2; }
 done
 [[ -f "$LIB_SOURCE" ]] || { printf 'Missing library: %s\n' "$LIB_SOURCE" >&2; exit 2; }
@@ -38,7 +38,9 @@ expect_failure() {
 }
 manager_env_or_setting() {
   case "$1" in
+    go_gc) printf '%s' "${MOCK_GO_GC_SETTING:-}" ;;
     net_tune) printf '%s' "${MOCK_TUNE_SETTING:-}" ;;
+    net_tune_buffer_mb) printf '%s' "${MOCK_BUFFER_SETTING:-}" ;;
     net_tune_mtu) printf '%s' "${MOCK_MTU_SETTING:-}" ;;
     *) printf '%s' "${2:-}" ;;
   esac
@@ -235,6 +237,46 @@ test_explicit_opt_in_values() {
     )
   done
 }
+test_numeric_inputs_are_bounded_and_decimal() {
+  NET_TUNE_MEM_KB=000131072
+  assert_eq 131072 "$(net_tune_mem_kb)" 'memory override strips leading zeroes'
+  assert_eq '2048 4096 8192' "$(net_tune_tcp_mem_pages)" 'memory page values preserve decimal semantics'
+  NET_TUNE_MEM_KB=999999999999999999999999999999
+  assert_eq '8192 16384 32768' "$(net_tune_tcp_mem_pages)" 'extreme memory override saturates at the documented cap'
+  MOCK_BUFFER_SETTING=0000000000002048
+  assert_eq 2047 "$(net_tune_buffer_mb)" 'TCP buffer override remains within signed-int sysctl range'
+  MOCK_BUFFER_SETTING=0000000000000000
+  NET_TUNE_MEM_KB=131072
+  assert_eq 16 "$(net_tune_buffer_mb)" 'zero buffer override uses memory-based default'
+  unset NET_TUNE_MEM_KB
+  effective_memory_kb() { printf '000131072'; }
+  assert_eq 131072 "$(net_tune_mem_kb)" 'shared cgroup capacity is preferred to host memory'
+  assert_eq 16 "$(net_tune_buffer_mb)" 'cgroup capacity selects small buffer tier'
+}
+test_relative_state_path_fails_without_hanging() {
+  local rc=0
+  (
+    cd "$CASE_DIR"
+    timeout 2 bash -c '
+      set -eu
+      . "$1"
+      BASE_DIR="$2"
+      NET_TUNE_STATE_DIR=relative-state
+      net_tune_state_prepare
+    ' _ "$RUN_DIR/tune-under-test.sh" "$BASE_DIR"
+  ) >"$CASE_DIR/output/relative-path.log" 2>&1 || rc=$?
+  [[ "$rc" != 0 && "$rc" != 124 && "$rc" != 137 ]] || fail "relative state path must fail promptly (status $rc)"
+  [[ ! -e "$CASE_DIR/relative-state" ]] || fail 'relative state path created a directory'
+}
+test_gc_policy_tracks_the_finite_role_budget() {
+  assert_eq 50 "$(go_gc_value 24MiB)" 'small workers collect earlier'
+  assert_eq 100 "$(go_gc_value 128MiB)" 'large role keeps default collection target'
+  MOCK_GO_GC_SETTING=off
+  assert_eq off "$(go_gc_value 24MiB)" 'explicit GC off keeps a finite soft limit'
+  assert_eq 100 "$(go_gc_value '')" 'unknown memory limit cannot disable collection'
+  assert_eq 100 "$(go_gc_value off)" 'unlimited memory setting cannot disable collection'
+  assert_eq 100 "$(go_gc_value 0MiB)" 'zero memory limit cannot disable collection'
+}
 test_default_state_and_roundtrip() {
   apply_network_tune
   assert_eq "$EXPECTED_STATE" "$(net_tune_state_file)" 'default state path'
@@ -399,7 +441,10 @@ test_real_plan_requires_explicit_mtu_and_available_bbr() {
   before="$(case_fingerprint)"
   net_tune_original_plan_entries >"$CASE_DIR/output/default.tsv"
   if grep -q $'^mtu\t' "$CASE_DIR/output/default.tsv"; then fail 'default plan changed MTU'; fi
-  if grep -qE 'qdisc|modules-load|sysctl.d' "$CASE_DIR/output/default.tsv"; then fail 'plan included unowned qdisc or boot configuration'; fi
+  if grep -qE '^qdisc|modules-load|sysctl.d' "$CASE_DIR/output/default.tsv"; then fail 'plan included unowned qdisc or boot configuration'; fi
+  assert_contains "$CASE_DIR/output/default.tsv" $'sysctl\tnet.core.default_qdisc\tfq'
+  assert_contains "$CASE_DIR/output/default.tsv" $'sysctl\tnet.ipv4.udp_rmem_min\t16384'
+  assert_contains "$CASE_DIR/output/default.tsv" $'sysctl\tnet.ipv4.udp_wmem_min\t16384'
   assert_contains "$CASE_DIR/output/default.tsv" $'sysctl\tnet.ipv4.tcp_congestion_control\tbbr'
   MOCK_MTU_SETTING=1420
   net_tune_original_plan_entries >"$CASE_DIR/output/mtu.tsv"
@@ -454,6 +499,8 @@ test_lock_failure_prevents_state_and_writes() {
 
 TESTS=(
   test_dry_runs_without_state test_disabled_values test_explicit_opt_in_values
+  test_numeric_inputs_are_bounded_and_decimal test_relative_state_path_fails_without_hanging
+  test_gc_policy_tracks_the_finite_role_budget
   test_default_state_and_roundtrip test_override_path_with_spaces
   test_atomic_journal_replacement test_reapply_is_idempotent test_previews_with_existing_journal
   test_journal_commit_failure_prevents_writes test_write_failure_retains_recoverable_record

@@ -21,11 +21,11 @@ PASS=0
 cleanup() {
   local unit pf pid
   for unit in "${UNITS[@]}"; do systemctl stop "$unit" >/dev/null 2>&1 || true; done
-  for pf in "$T/control/runtime/tuic.pid" "$T/control/runtime/hysteria.pid"; do
+  for pf in "$T/control/runtime/xray.pid" "$T/control/runtime/tuic.pid" "$T/control/runtime/hysteria.pid"; do
     [ -f "$pf" ] || continue
     pid="$(cat "$pf")"
     if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/$pid/cmdline" ] &&
-       tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq "$T/udp-fixture.py"; then
+       tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq -e "$T/udp-fixture.py" -e "$T/xray-fixture.py"; then
       kill -KILL "$pid" 2>/dev/null || true
     fi
   done
@@ -54,6 +54,7 @@ BASE_DIR="$T/control"
 CERT_DIR="$BASE_DIR/certs"
 RUNTIME_DIR="$BASE_DIR/runtime"
 LOG_DIR="$BASE_DIR/logs"
+CONFIG_FILE="$BASE_DIR/config.json"
 LIB_DIR="$T/lib"
 DATA_PLANE_DIR="$T/state/data"
 TUIC_CONFIG_FILE="$BASE_DIR/tuic.json"
@@ -231,11 +232,15 @@ HYSTERIA_CONFIG_FILE="$BASE_DIR/hysteria.yaml"
 TUIC_PID_FILE="$RUNTIME_DIR/tuic.pid"
 HYSTERIA_PID_FILE="$RUNTIME_DIR/hysteria.pid"
 NODES_FILE="$BASE_DIR/no-real-nodes"
+CONFIG_FILE="$BASE_DIR/config.json"
+PID_FILE="$RUNTIME_DIR/xray.pid"
 XRAY_BIN="$TEST_ROOT/no-real-xray"
+if [ "${XM_TEST_MAIN_RESTART:-0}" = 1 ]; then XRAY_BIN="$TEST_ROOT/fake-xray"; fi
 CLOUDFLARED_BIN="$TEST_ROOT/no-real-cloudflared"
 TUIC_BIN="$(readlink -f "$(command -v python3)")"
 HYSTERIA_BIN="$TUIC_BIN"
 command_exists() { command -v "$1" >/dev/null 2>&1; }
+sha256_file() { sha256sum "$1" | awk '{print $1}'; }
 print_err() { printf '%s\n' "$*" >&2; }
 print_warn() { printf '%s\n' "$*" >&2; }
 print_ok() { printf '%s\n' "$*"; }
@@ -262,7 +267,8 @@ xm_load_all() {
   source "$LIB_DIR/service.sh"
   # shellcheck source=/dev/null
   source "$LIB_DIR/core.sh"
-  go_mem_limit_value() { :; }
+  go_mem_limit_value() { [ "${XM_TEST_MAIN_RESTART:-0}" != 1 ] || printf '96MiB'; }
+  go_gc_value() { if [ "$1" = 96MiB ]; then printf '50'; else printf '100'; fi; }
   need_tuic() { [ -f "$TUIC_CONFIG_FILE" ]; }
   need_hysteria() { [ -f "$HYSTERIA_CONFIG_FILE" ]; }
   ensure_tuic_core() { :; }
@@ -273,6 +279,11 @@ xm_load_all() {
   start_hysteria_service() {
     start_aux_one Hysteria2 "$HYSTERIA_BIN" "$HYSTERIA_CONFIG_FILE" "$HYSTERIA_PID_FILE" "$LOG_DIR/hysteria.log" yaml "$TEST_ROOT/udp-fixture.py" __CONFIG__
   }
+  if [ "${XM_TEST_MAIN_RESTART:-0}" = 1 ]; then
+    systemd_available() { return 1; }
+    openrc_available() { return 1; }
+    ensure_aux_services() { :; }
+  fi
 }
 SH
 export XM_DATA_PLANE_USER="$DATA_PLANE_USER" XM_DATA_PLANE_GROUP="$DATA_PLANE_GROUP"
@@ -285,6 +296,71 @@ grep -q 'watchdog: sidecar' "$T/watchdog-failure.log" || { cat "$T/watchdog-fail
 check_marker
 rm -- "$DATA_PLANE_DIR/tuic.json"
 pass 'actual watchdog reports sidecar failure with nonzero exit, aux_ok=0 and completed cleanup'
+
+if data_plane_setpriv_supported; then
+  cat >"$T/fake-xray" <<'SH'
+#!/usr/bin/env bash
+for arg in "$@"; do [ "$arg" != -test ] || exit 0; done
+exec python3 "$(dirname "$0")/xray-fixture.py" "$@"
+SH
+  cat >"$T/xray-fixture.py" <<'PY'
+import json, os, pathlib, signal, sys, time
+config = sys.argv[sys.argv.index('-c') + 1]
+certs = []
+def inspect(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in ('certificateFile', 'keyFile'):
+                assert open(item).read()
+                assert not os.access(item, os.W_OK)
+                certs.append(item)
+            else:
+                inspect(item)
+    elif isinstance(value, list):
+        for item in value: inspect(item)
+inspect(json.load(open(config)))
+control = pathlib.Path(__file__).parent / 'control' / 'config.json'
+print(json.dumps(dict(pid=os.getpid(), uid=os.getuid(), cwd=os.getcwd(), config=config,
+    certs=certs, writable=os.access(config, os.W_OK), control_readable=os.access(control, os.R_OK),
+    mem=os.getenv('GOMEMLIMIT'), gogc=os.getenv('GOGC'), hup_ignored=signal.getsignal(signal.SIGHUP)==signal.SIG_IGN)), flush=True)
+while True: time.sleep(1)
+PY
+  chmod 0755 "$T/fake-xray"
+  chmod 0644 "$T/xray-fixture.py"
+  jq -n --arg cert "$CERT_DIR/server.crt" --arg key "$CERT_DIR/server.key" \
+    '{inbounds:[{streamSettings:{tlsSettings:{certificates:[{certificateFile:$cert,keyFile:$key}]}}}]}' >"$BASE_DIR/config.json"
+  chmod 0600 "$BASE_DIR/config.json"
+  await_xray_fixture() {
+    local attempt pid
+    for ((attempt=0; attempt<50; attempt++)); do
+      pid="$(cat "$RUNTIME_DIR/xray.pid" 2>/dev/null || true)"
+      if [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+         tail -n 1 "$LOG_DIR/xray.log" 2>/dev/null | jq -e --argjson pid "$pid" '.pid==$pid' >/dev/null 2>&1; then return 0; fi
+      sleep 0.1
+    done
+    cat "$LOG_DIR/xray.log" >&2
+    return 1
+  }
+  for cycle in 1 2; do
+    XM_TEST_MAIN_RESTART=1 "$T/scripts/watchdog.sh" >"$T/watchdog-main-$cycle.log" 2>&1 || {
+      cat "$T/watchdog-main-$cycle.log"; fail 'standalone main restart failed';
+    }
+    await_xray_fixture || fail 'standalone Xray fixture did not start'
+    tail -n 1 "$LOG_DIR/xray.log" | jq -e --argjson uid "$DATA_PLANE_UID" --arg dir "$DATA_PLANE_DIR" \
+      '.uid==$uid and .cwd==$dir and .config==($dir+"/xray.json") and (.certs|length)==2 and
+       all(.certs[]; startswith($dir+"/certs/")) and .writable==false and .control_readable==false and
+       .mem=="96MiB" and .gogc=="50" and .hup_ignored==true' >/dev/null || fail 'standalone privilege or runtime environment mismatch'
+    [ "$(stat -c '%u:%g:%a' "$DATA_PLANE_DIR/xray.json")" = "0:$DATA_PLANE_GID:640" ] || fail 'standalone staged config permissions'
+    pid="$(cat "$RUNTIME_DIR/xray.pid")"
+    [ "${first_main_pid:-}" != "$pid" ] || fail 'watchdog did not replace killed main process'
+    first_main_pid="$pid"
+    kill -KILL "$pid"
+  done
+  rm -- "$RUNTIME_DIR/xray.pid"
+  pass 'actual standalone watchdog replaces killed Xray under the data UID using staged config, read-only certificates and Go memory settings'
+else
+  echo 'SKIP: standalone Xray UID assertion requires util-linux setpriv'
+fi
 
 if command_exists systemctl && [ -d /run/systemd/system ] && systemctl show-environment >/dev/null 2>&1; then
   SERVICE_NAME="xm-security-main-${T##*.}"
@@ -304,6 +380,7 @@ if command_exists systemctl && [ -d /run/systemd/system ] && systemctl show-envi
     systemctl() { :; }
     go_mem_limit_value() { :; }
     go_gc_requested() { return 1; }
+    go_gc_value() { printf '100'; }
     manager_env_or_setting() { :; }
     TUIC_CONFIG_FILE="$BASE_DIR/absent-tuic.json"
     HYSTERIA_CONFIG_FILE="$BASE_DIR/absent-hysteria.yaml"
@@ -318,6 +395,7 @@ if command_exists systemctl && [ -d /run/systemd/system ] && systemctl show-envi
     systemctl() { :; } # Generation only: never enable a real service/timer.
     go_mem_limit_value() { :; }
     go_gc_requested() { return 1; }
+    go_gc_value() { printf '100'; }
     manager_env_or_setting() { :; }
     create_systemd_units
   )

@@ -72,8 +72,19 @@ aux_singleton_available() {
 aux_port_valid() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]; }
 aux_bandwidth_valid() { [[ "$1" =~ ^(0|[1-9][0-9]{0,8})$ ]]; }
 
+# Flow control limits are ceilings, not preallocated buffers. Keep small
+# containers conservative while giving high-BDP connections room to grow.
+aux_quic_windows() {
+  local memory=131072
+  if declare -F effective_memory_kb >/dev/null; then memory="$(effective_memory_kb)" || return 1; fi
+  [[ "$memory" =~ ^[1-9][0-9]{0,11}$ ]] || memory=131072
+  if [ "$memory" -ge 524288 ]; then printf '16777216 67108864 33554432'
+  elif [ "$memory" -ge 262144 ]; then printf '8388608 33554432 16777216'
+  else printf '4194304 8388608 8388608'; fi
+}
+
 render_tuic_config() {
-  local tag="$1" output="$2" port uuid password cert key
+  local tag="$1" output="$2" port uuid password cert key stream connection send early=false windows value
   node_meta_array "$tag" || return 1
   port="${NODE_META[2]}"; uuid="${NODE_META[3]}"; password="${NODE_META[4]}"
   cert="${NODE_META[17]}"; key="${NODE_META[18]}"
@@ -82,15 +93,22 @@ render_tuic_config() {
     return 1
   fi
   validate_certificate_pair "$cert" "$key" || { print_err "TUIC 节点 ${tag} 的 TLS 证书与私钥无效。"; return 1; }
+  windows="$(aux_quic_windows)" || return 1
+  read -r stream connection send <<<"$windows"
+  # Early data changes replay semantics; preserve the default and require an
+  # explicit opt-in for clients that support resumed zero-RTT handshakes.
+  value="$(manager_env_or_setting tuic_zero_rtt 0)" || return 1
+  case "$value" in 1|on|true) early=true ;; 0|off|false|'') ;; *) print_err 'tuic_zero_rtt 必须是 0 或 1。'; return 1 ;; esac
   jq -n --arg server "[::]:${port}" --arg uuid "$uuid" --arg password "$password" \
-    --arg cert "$cert" --arg key "$key" '{
+    --arg cert "$cert" --arg key "$key" --argjson stream "$stream" --argjson send "$send" --argjson early "$early" '{
       server:$server, users:{($uuid):$password}, certificate:$cert, private_key:$key,
-      alpn:["h3"], congestion_control:"bbr", zero_rtt_handshake:false, dual_stack:true, log_level:"warn"
+      alpn:["h3"], congestion_control:"bbr", zero_rtt_handshake:$early, dual_stack:true, log_level:"warn",
+      receive_window:$stream, send_window:$send
     }' >"$output"
 }
 
 render_hysteria_config() {
-  local tag="$1" output="$2" port password cert key up down
+  local tag="$1" output="$2" port password cert key up down stream connection send windows
   node_meta_array "$tag" || return 1
   port="${NODE_META[2]}"; password="${NODE_META[4]}"
   cert="${NODE_META[17]}"; key="${NODE_META[18]}"
@@ -100,10 +118,14 @@ render_hysteria_config() {
     return 1
   fi
   validate_certificate_pair "$cert" "$key" || { print_err "Hysteria2 节点 ${tag} 的 TLS 证书与私钥无效。"; return 1; }
+  windows="$(aux_quic_windows)" || return 1
+  read -r stream connection send <<<"$windows"
   # Hysteria 的 YAML 解析器接受 JSON。同样的编码保护密码与证书路径。
   jq -n --arg listen ":$port" --arg password "$password" --arg cert "$cert" --arg key "$key" \
-    --argjson up "$up" --argjson down "$down" '
-      {listen:$listen, tls:{cert:$cert, key:$key}, auth:{type:"password", password:$password}}
+    --argjson up "$up" --argjson down "$down" --argjson stream "$stream" --argjson connection "$connection" '
+      {listen:$listen, tls:{cert:$cert, key:$key}, auth:{type:"password", password:$password},
+       quic:{initStreamReceiveWindow:($stream / 2), maxStreamReceiveWindow:$stream,
+             initConnReceiveWindow:($connection / 2), maxConnReceiveWindow:$connection}}
       # jq 的对象值里 `(A) + (B)` 不会被解析成加法（报 unexpected '+'），
       # 必须整体再包一层括号，否则整个 sidecar 配置生成直接失败。
       + (if $up == 0 and $down == 0 then {} else {bandwidth: (

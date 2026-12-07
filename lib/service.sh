@@ -426,11 +426,8 @@ create_systemd_units() {
   if [ -n "${mem_limit}" ]; then
     mem_line="Environment=GOMEMLIMIT=${mem_limit}"
   fi
-  # P5：GOGC=off 彻底关闭逃逸堆目标（可选）；MemoryHigh/MemoryMax 软硬内存上限（可选）
-  gogc_line=""
-  if go_gc_requested; then
-    gogc_line="Environment=GOGC=off"
-  fi
+  # Match collection pressure to the role's finite memory budget.
+  gogc_line="Environment=GOGC=$(go_gc_value "${mem_limit}")"
   mem_high="$(manager_env_or_setting "mem_high_mb")"
   mem_max="$(manager_env_or_setting "mem_max_mb")"
   memory_high_line=""
@@ -552,14 +549,11 @@ create_openrc_units() {
   local mem_line gogc_line
   local mem_limit
   mem_line=""
-  gogc_line=""
   mem_limit="$(go_mem_limit_value)"
   if [ -n "${mem_limit}" ]; then
     mem_line="export GOMEMLIMIT=${mem_limit}"
   fi
-  if go_gc_requested; then
-    gogc_line="export GOGC=off"
-  fi
+  gogc_line="export GOGC=$(go_gc_value "${mem_limit}")"
 
   cat >"${OPENRC_SERVICE_FILE}" <<EOF
 #!/sbin/openrc-run
@@ -825,10 +819,7 @@ start_service() {
     if [ -n "${mem_limit}" ]; then
       env_prefix+=(GOMEMLIMIT="${mem_limit}")
     fi
-    # P5：可选 GOGC=off（彻底关闭逃逸堆目标，适合希望避免频繁 GC 的场景）
-    if go_gc_requested; then
-      env_prefix+=(GOGC="off")
-    fi
+    env_prefix+=(GOGC="$(go_gc_value "${mem_limit}")")
     (
       trap '' HUP
       close_inherited_lock_fd
