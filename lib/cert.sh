@@ -118,11 +118,60 @@ _cert_dns_matches() {
   fi
 }
 
+_cert_ipv4_valid() {
+  local address="$1" octet
+  local -a octets=()
+  [[ "${address}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  IFS=. read -r -a octets <<<"${address}"
+  [ "${#octets[@]}" -eq 4 ] || return 1
+  for octet in "${octets[@]}"; do
+    (( 10#${octet} <= 255 )) || return 1
+  done
+}
+
+_cert_ipv6_valid() {
+  local address="$1" ipv4_tail left right part group_count
+  local -a groups=() left_groups=() right_groups=()
+  [[ "${address}" == *:* ]] || return 1
+  [[ ! "${address}" =~ [^0-9A-Fa-f:.] ]] || return 1
+  [[ "${address}" != *::*::* ]] || return 1
+  if [[ "${address}" == *.* ]]; then
+    ipv4_tail="${address##*:}"
+    _cert_ipv4_valid "${ipv4_tail}" || return 1
+    address="${address%:*}:0:0"
+  fi
+  if [[ "${address}" == *::* ]]; then
+    left="${address%%::*}"
+    right="${address#*::}"
+    [[ "${left}" != :* && "${left}" != *: && "${right}" != :* && "${right}" != *: ]] || return 1
+    if [[ -n "${left}" ]]; then IFS=: read -r -a left_groups <<<"${left}"; fi
+    if [[ -n "${right}" ]]; then IFS=: read -r -a right_groups <<<"${right}"; fi
+    for part in "${left_groups[@]}" "${right_groups[@]}"; do
+      [[ "${part}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+    group_count=$(( ${#left_groups[@]} + ${#right_groups[@]} ))
+    (( group_count < 8 ))
+  else
+    [[ "${address}" != :* && "${address}" != *: ]] || return 1
+    IFS=: read -r -a groups <<<"${address}"
+    (( ${#groups[@]} == 8 )) || return 1
+    for part in "${groups[@]}"; do
+      [[ "${part}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
+  fi
+}
+
 cert_covers_host() {
   local cert_file="$1" host="$2" text cn san entry checkip_output
   [ -f "${cert_file}" ] && [ -n "${host}" ] || return 1
   [[ "${host}" != *[[:space:][:cntrl:]]* ]] || return 1
   case "${host}" in \[*\]) host="${host:1:${#host}-2}" ;; esac
+  # OpenSSL can print a positive IP match for malformed IPv6; reject invalid literals first.
+  if [[ "${host}" == *:* ]]; then
+    _cert_ipv6_valid "${host}" || return 1
+  elif [[ "${host}" =~ ^[0-9.]+$ ]]; then
+    _cert_ipv4_valid "${host}" || return 1
+  fi
   text="$(openssl x509 -in "${cert_file}" -noout -text 2>/dev/null)" || return 1
   # IP 只能匹配 iPAddress SAN；交给 OpenSSL 比较 IPv6 的等价写法，绝不回退 CN。
   if [[ "${host}" == *:* ]] || [[ "${host}" =~ ^[0-9.]+$ ]]; then

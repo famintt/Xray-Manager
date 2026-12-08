@@ -62,7 +62,14 @@ expect_ok 'IPv6 SAN canonical equivalence' cert_covers_host "${CERT_DIR}/ip.crt"
 expect_ok 'bracketed IPv6 SAN' cert_covers_host "${CERT_DIR}/ip.crt" '[2001:db8::4]'
 expect_fail 'IPv4 mismatch' cert_covers_host "${CERT_DIR}/ip.crt" 192.0.2.5
 expect_fail 'IP may not use DNS CN' cert_covers_host "${CERT_DIR}/ipcn.crt" 192.0.2.4
+expect_ok 'compressed IPv6 literal syntax' _cert_ipv6_valid '2001:db8::4'
+expect_ok 'expanded IPv6 literal syntax' _cert_ipv6_valid '2001:0db8:0:0:0:0:0:4'
+expect_ok 'IPv4-mapped IPv6 literal syntax' _cert_ipv6_valid '::ffff:192.0.2.4'
+expect_fail 'malformed IPv4 octet' _cert_ipv4_valid 256.0.2.4
 expect_fail 'malformed certificate host' cert_covers_host "${CERT_DIR}/ip.crt" '2001:::4'
+expect_fail 'multiple IPv6 compression markers' _cert_ipv6_valid '2001::db8::4'
+expect_fail 'IPv6 group exceeds 16 bits' _cert_ipv6_valid '2001:db8::10000'
+expect_fail 'IPv6 compression cannot omit zero groups' _cert_ipv6_valid '1:2:3:4:5:6:7:8::'
 expect_ok 'certificate key pair' validate_certificate_pair "${CERT_DIR}/san.crt" "${CERT_DIR}/san.key"
 expect_fail 'mismatched custom key' validate_certificate_pair "${CERT_DIR}/san.crt" "${CERT_DIR}/cn.key"
 printf 'not a certificate\n' >"${CERT_DIR}/invalid.crt"
