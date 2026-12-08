@@ -119,15 +119,15 @@ _cert_dns_matches() {
 }
 
 cert_covers_host() {
-  local cert_file="$1" host="$2" text cn san entry
+  local cert_file="$1" host="$2" text cn san entry checkip_output
   [ -f "${cert_file}" ] && [ -n "${host}" ] || return 1
   [[ "${host}" != *[[:space:][:cntrl:]]* ]] || return 1
   case "${host}" in \[*\]) host="${host:1:${#host}-2}" ;; esac
   text="$(openssl x509 -in "${cert_file}" -noout -text 2>/dev/null)" || return 1
   # IP 只能匹配 iPAddress SAN；交给 OpenSSL 比较 IPv6 的等价写法，绝不回退 CN。
   if [[ "${host}" == *:* ]] || [[ "${host}" =~ ^[0-9.]+$ ]]; then
-    openssl x509 -in "${cert_file}" -noout -checkip "${host}" >/dev/null 2>&1
-    return $?
+    checkip_output="$(LC_ALL=C openssl x509 -in "${cert_file}" -noout -checkip "${host}" 2>&1 || true)"
+    [[ "${checkip_output}" =~ ^IP[[:space:]].*[[:space:]]does[[:space:]]match[[:space:]]certificate$ ]]
   fi
   [[ "${host}" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
   if [[ "${text}" == *'X509v3 Subject Alternative Name:'* ]]; then
