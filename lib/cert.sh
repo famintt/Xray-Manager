@@ -127,7 +127,10 @@ cert_covers_host() {
   # IP 只能匹配 iPAddress SAN；交给 OpenSSL 比较 IPv6 的等价写法，绝不回退 CN。
   if [[ "${host}" == *:* ]] || [[ "${host}" =~ ^[0-9.]+$ ]]; then
     checkip_output="$(LC_ALL=C openssl x509 -in "${cert_file}" -noout -checkip "${host}" 2>&1 || true)"
-    [[ "${checkip_output}" =~ ^IP[[:space:]].*[[:space:]]does[[:space:]]match[[:space:]]certificate$ ]]
+    case "${checkip_output}" in
+      'IP '*" does match certificate") return 0 ;;
+      *) return 1 ;;
+    esac
   fi
   [[ "${host}" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
   if [[ "${text}" == *'X509v3 Subject Alternative Name:'* ]]; then
