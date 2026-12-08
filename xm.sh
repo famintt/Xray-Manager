@@ -7,7 +7,7 @@ set -eEuo pipefail
 umask 077
 
 PROJECT_NAME="Xray 管理器"
-SCRIPT_VERSION="1.5.1"
+SCRIPT_VERSION="1.5.2"
 REPO_OWNER="famintt"
 REPO_NAME="Xray-Manager"
 
