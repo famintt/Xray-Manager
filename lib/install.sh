@@ -308,6 +308,25 @@ install_cloudflared_candidate() {
   case "$asset" in cloudflared-linux-amd64|cloudflared-linux-arm64|cloudflared-linux-armhf|cloudflared-linux-arm) ;; *) return 1 ;; esac
   local -a urls=()
 
+  case "${verify_mode}" in
+    pin|latest|sha256)
+      if ! printf '%s' "${expected}" | grep -Eq '^[a-fA-F0-9]{64}$'; then
+        print_err "cloudflared 必须提供可信 SHA256（模式 ${verify_mode}）。"
+        return 1
+      fi
+      ;;
+    tofu)
+      [ "${CLOUDFLARED_ALLOW_TOFU:-0}" = 1 ] || {
+        print_err "cloudflared 新版本尚无可信摘要，且 CLOUDFLARED_ALLOW_TOFU 未开启。"
+        return 1
+      }
+      ;;
+    *)
+      print_err "cloudflared 未知校验模式 ${verify_mode}，拒绝安装。"
+      return 1
+      ;;
+  esac
+
   urls+=("https://github.com/cloudflare/cloudflared/releases/download/${version}/${asset}")
   [ -n "${CLOUDFLARED_MIRROR_BASE:-}" ] && urls+=("${CLOUDFLARED_MIRROR_BASE}/${asset}")
 
@@ -315,7 +334,7 @@ install_cloudflared_candidate() {
   print_info "正在安装 cloudflared ${version}（${asset}）"
   if ! download_file_multi "${tmpfile}" "${urls[@]}"; then
     rm -f "${tmpfile}"
-    print_warn "下载 cloudflared ${version} 失败（已尝试 ${#urls[@]} 个源）。"
+    print_err "下载 cloudflared ${version} 失败（已尝试 ${#urls[@]} 个源），旧文件未改动。"
     return 1
   fi
   if [ "$verify_mode" = tofu ]; then
@@ -343,10 +362,13 @@ install_cloudflared_candidate() {
   fi
   if ! install_atomic "${tmpfile}" "${CLOUDFLARED_BIN}" 0755; then
     rm -f "${tmpfile}"
-    print_warn "写入 ${CLOUDFLARED_BIN} 失败。"
+    print_err "写入 ${CLOUDFLARED_BIN} 失败。"
     return 1
   fi
   rm -f "${tmpfile}"
+  if ! ensure_binary_runs "${CLOUDFLARED_BIN}" "cloudflared" version; then
+    return 1
+  fi
   print_ok "cloudflared 已安装到 ${CLOUDFLARED_BIN}（${version}，校验：${verify_mode}）"
   return 0
 }

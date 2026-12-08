@@ -19,7 +19,7 @@ env_port() {
 
 auto_has_node_env() {
   local v
-  for v in vlrt xrpt grpt wspt xwpt gwpt tupt hypt otpt argo; do
+  for v in vlrt xrpt grpt wspt xwpt gwpt tupt hypt argo; do
     if [ -n "$(env_var "$v")" ]; then
       return 0
     fi
@@ -37,8 +37,7 @@ auto_collect_specs() {
     xwpt:vless-xhttp-cdn \
     gwpt:vless-grpc-cdn \
     tupt:tuic-v5 \
-    hypt:hy2 \
-    otpt:otter; do
+    hypt:hy2 ; do
     var="${entry%%:*}"
     proto="${entry##*:}"
     raw="$(env_var "$var")"

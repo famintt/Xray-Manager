@@ -22,12 +22,12 @@ delete_all_nodes() {
   local tag cert_file key_file
   init_storage
   acquire_lock
+  if ! retire_legacy_otter_nodes; then release_lock || true; return 1; fi
   state_transaction_begin delete-all
   state_transaction_phase mutating
   while IFS= read -r tag; do
     [ -n "${tag}" ] || continue
     stop_argo_node "${tag}"
-    otter_remove_node "${tag}" || true
     cert_file="$(node_value "${tag}" "certificate_path")"
     key_file="$(node_value "${tag}" "key_path")"
     remove_node_certificates "${tag}" "${cert_file}" "${key_file}"
@@ -141,12 +141,20 @@ delete_node() {
   fi
 
   acquire_lock
+  if [ "$protocol" = otter ]; then
+    if retire_legacy_otter_nodes; then
+      release_lock
+      print_ok "旧 Otter 节点已停止并归档：$tag"
+      return 0
+    fi
+    release_lock || true
+    return 1
+  fi
   cert_file="$(node_value "$tag" "certificate_path")"
   key_file="$(node_value "$tag" "key_path")"
   if [[ "${protocol}" == *-argo ]]; then
     stop_argo_node "$tag"
   fi
-  otter_remove_node "$tag" || true
   delete_node_records "$tag"
   remove_node_certificates "$tag" "$cert_file" "$key_file"
   invalidate_port_caches

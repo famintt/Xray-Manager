@@ -58,8 +58,6 @@ fatal() { reject "fatal $*"; }
 rotate_log_file() { record rotate; }
 warn_if_bindv6only() { record bindv6; }
 stage_xray_data_plane_config() { :; }
-otter_stop_all() { :; }
-otter_sync_all() { :; }
 go_mem_limit_value() { record memory; printf 64MiB; }
 systemd_available() { [ "${BACKEND}" = systemd ]; }
 openrc_available() { [ "${BACKEND}" = openrc ]; }
@@ -432,8 +430,8 @@ printf 'PASS: lifecycle regression (%s scenarios, %s assertions; contexts: if an
 
   for context in if or; do
     for ownership in nested autonomous; do
-      # Every install_core_locked step fails once, proving early return under
-      # the same ignored-errexit contexts as the lifecycle cases above.
+      # Hard failures must return early under ignored-errexit contexts. Tune is
+      # soft-fail by design; its case asserts the warning path and full continuation.
       for failure in '' dependencies storage sync xray aux cleanup low-memory \
         render tune systemd-units service.start argo.restart permissions; do
         run_install_case "${context}" "${ownership}" systemd 0 "${failure}"

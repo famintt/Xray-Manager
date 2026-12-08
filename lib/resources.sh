@@ -109,7 +109,7 @@ resource_component_counts() {
     [ "$file" != "${NODES_FILE:-}" ] || manager="${RESOURCE_MANAGER:-$manager}"
     counts="$(jq -er --arg manager "$manager" 'select(type == "object") | [(length),
       ([.[] | select((.protocol // "") | test("argo"))] | length),
-      ([.[] | select(.protocol == "otter" or ($manager == "xray" and (.protocol == "tuic-v5" or .protocol == "hy2" or .protocol == "snell")) or ($manager == "mihomo" and .protocol == "snell"))] | length)] | @tsv' "$file" 2>/dev/null)" || continue
+      ([.[] | select(($manager == "xray" and (.protocol == "tuic-v5" or .protocol == "hy2" or .protocol == "snell")) or ($manager == "mihomo" and .protocol == "snell"))] | length)] | @tsv' "$file" 2>/dev/null)" || continue
     IFS=$'	' read -r nodes argo aux <<<"$counts"
     if [ "$file" != "${NODES_FILE:-}" ] && [ "$nodes" -gt 0 ]; then RESOURCE_CORE_COUNT=$((RESOURCE_CORE_COUNT + 1)); fi
     RESOURCE_ARGO_COUNT=$((RESOURCE_ARGO_COUNT + argo)); RESOURCE_AUX_COUNT=$((RESOURCE_AUX_COUNT + aux))

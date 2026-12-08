@@ -133,7 +133,7 @@ xray_topology_rows() {
 xray_protocol_supported() {
   case "$1" in
     vless-*) return 0 ;;
-    tuic-v5|hy2|otter) return 0 ;;
+    tuic-v5|hy2) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -147,7 +147,7 @@ xray_validate_topology() {
     [ -n "${tag}" ] || continue
     total=$((total + 1))
     if ! xray_protocol_supported "${protocol}"; then
-      print_err "拓扑校验：节点 ${tag} 的协议 ${protocol:-<空>} 不在支持列表（vless-*/tuic-v5/hy2/otter）。"
+      print_err "拓扑校验：节点 ${tag} 的协议 ${protocol:-<空>} 不在支持列表（vless-*/tuic-v5/hy2）。"
       failed=1
       continue
     fi
@@ -191,6 +191,10 @@ xray_validate_topology() {
 
 render_config() {
   local inbounds_json tmp tags level outbound_sockopt
+  if ! retire_legacy_otter_nodes; then
+    print_err "旧 Otter 退役未完成，拒绝生成配置。"
+    return 1
+  fi
   if ! xray_validate_topology; then
     return 1
   fi
@@ -342,9 +346,6 @@ render_inbound_for_tag() {
       _vless_inbound "$tag" "$name" "$port" "$uuid" "$network" none "$sni" "$ws_path" "" "" "" "" "" "argo" "127.0.0.1" ;;
     tuic-v5|hy2)
       # 官方 TUIC v5 / Hysteria2 由 sidecar 核心处理，不写入 Xray 配置。
-      return 0 ;;
-    otter)
-      # otter 是独立侧车进程（otter-server），不写入 Xray 配置。
       return 0 ;;
     *) print_warn "未知 Xray 协议：${protocol}"; return 1 ;;
   esac

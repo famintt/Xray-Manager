@@ -644,8 +644,11 @@ service_state() {
 
 stop_service() {
   local log_file="${BASE_DIR}/logs/xray.log" reason_file="${BASE_DIR}/logs/stop_reason.log" prev_file="${BASE_DIR}/logs/stop_reason.prev.log" status=0
+  if [ "${XM_OTTER_MIGRATING:-0}" != 1 ] && declare -F retire_legacy_otter_nodes >/dev/null; then
+    retire_legacy_otter_nodes || status=1
+  fi
   stop_aux_services || status=1
-  if [ "${XM_TEST_MODE:-0}" != "1" ]; then otter_stop_all || status=1; fi
+
   if [ -s "${log_file}" ]; then
     if [ -s "${reason_file}" ] && [ ! -L "${reason_file}" ]; then
       cp -p -- "${reason_file}" "${prev_file}" 2>/dev/null || true
@@ -797,6 +800,9 @@ verify_data_plane_ready() {
 }
 
 start_service() {
+  if [ "${XM_OTTER_MIGRATING:-0}" != 1 ] && declare -F retire_legacy_otter_nodes >/dev/null; then
+    retire_legacy_otter_nodes || return 1
+  fi
   [ -x "${XRAY_BIN}" ] || fatal "尚未安装 xray。"
   rotate_log_file "${BASE_DIR}/logs/xray.log" || true
   "${XRAY_BIN}" run -test -c "${CONFIG_FILE}" >/dev/null || return 1
@@ -834,12 +840,7 @@ start_service() {
   start_aux_services || { print_err "官方 sidecar 核心启动失败。"; return 1; }
   if [ "${XM_TEST_MODE:-0}" != 1 ]; then verify_data_plane_ready || return 1; fi
   print_ok "服务状态：$(service_state)"
-  # 启停对称：stop_service 会停掉 otter，启动后必须同步拉起，否则安装/更新/恢复
-  # 路径会出现"主服务成功、otter 仍停止"的半可用状态。
-  if [ "${XM_TEST_MODE:-0}" != "1" ] && ! otter_sync_all; then
-    print_err "部分 otter 侧车节点未能启动，请检查 otter-<tag>.service。"
-    return 1
-  fi
+
 }
 
 ensure_singbox_ready() {

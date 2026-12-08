@@ -336,7 +336,7 @@ sub_report() {
     return 1
   fi
   print_ok "订阅已上报：${url}"
-  printf '全量原始节点：%s?format=links\nOTTO / Clash（含 Otter、Snell）：%s?format=clash&otter=1&snell=all\n' "$url" "$url"
+  printf '全量原始节点：%s?format=links\nClash（含 Snell）：%s?format=clash&snell=all\n' "$url" "$url"
   return 0
 }
 

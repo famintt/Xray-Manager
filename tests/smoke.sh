@@ -136,7 +136,21 @@ else
   fail "Hysteria 配置: $(cat "${HYSTERIA_CONFIG_FILE}" | head -5)"
 fi
 
+if bash "${ROOT}/tests/legacy-otter-migration.sh"; then pass "legacy Otter migration regressions"; else fail "legacy Otter migration regressions"; fi
+
 set_setting server_ip 203.0.113.10
+check_eq "批量 URI 编码保留以横杠开头的字段" "$(url_encode_many 'a&b.com' /p --arg-test)" $'a%26b.com\n%2Fp\n--arg-test'
+check_eq "jq 1.5 逐项 URI 编码回退" "$(
+  _jq_real="$(type -P jq)"
+  jq() {
+    if [[ "$1" == "--version" ]]; then
+      printf '%s\n' 'jq-1.5'
+    else
+      "$_jq_real" "$@"
+    fi
+  }
+  url_encode_many 'a&b.com' /p --arg-test
+)" $'a%26b.com\n%2Fp\n--arg-test'
 links="$(for tag in p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11; do build_share_link "$tag"; printf '\n'; done)"
 check_contains "Vision Reality 链接" "$links" 'flow=xtls-rprx-vision'
 check_contains "XHTTP Reality 链接" "$links" 'type=xhttp'
@@ -245,7 +259,12 @@ check_eq "命名：XUDP" "$(ENV_NAME=MiXeD auto_node_name XUDP)" "MiXeD-XUDP"
 
 # --- 拓扑校验 ---------------------------------------------------------------
 if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t' xray_validate_topology 2>/dev/null; then pass "拓扑校验 接受合法节点集"; else fail "拓扑校验 接受合法节点集"; fi
-if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t\nb\totter\t21002\t' xray_validate_topology 2>/dev/null; then pass "拓扑校验 接受 otter 侧车节点"; else fail "拓扑校验 接受 otter 侧车节点"; fi
+if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t\nb\totter\t21002\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝已退役 Otter 协议"; else pass "拓扑校验 拒绝已退役 Otter 协议"; fi
+if xray_protocol_supported otter; then fail "协议表拒绝 Otter"; else pass "协议表拒绝 Otter"; fi
+if grep -Fq otter_node_ready "${ROOT}/lib/cli-add.sh"; then fail "doctor 不再调用 Otter readiness"; else pass "doctor 不再调用 Otter readiness"; fi
+if grep -Fq ot_quic_window "${ROOT}/lib/node-auto.sh"; then fail "自动安装不再保存 Otter 设置"; else pass "自动安装不再保存 Otter 设置"; fi
+if grep -Eiq 'otter=1|Otter|OTTO' "${ROOT}/lib/sub.sh"; then fail "订阅不再广告 Otter"; else pass "订阅不再广告 Otter"; fi
+if grep -Eq 'otter_start_node|otter_stop_all|otter_node_running|otter_service_unit' "${ROOT}/lib/uninstall.sh"; then fail "卸载回滚不再恢复 Otter"; else pass "卸载回滚不再恢复 Otter"; fi
 if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t21001\t\nb\tvless-xhttp-reality\t21001\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝端口冲突"; else pass "拓扑校验 拒绝端口冲突"; fi
 if XRAY_TOPOLOGY_ROWS=$'a\tss\t21001\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝未支持协议"; else pass "拓扑校验 拒绝未支持协议"; fi
 if XRAY_TOPOLOGY_ROWS=$'a\tvless-reality\t70000\t' xray_validate_topology 2>/dev/null; then fail "拓扑校验 拒绝越界端口"; else pass "拓扑校验 拒绝越界端口"; fi
@@ -262,29 +281,10 @@ if uninstall_path_guard / /; then fail "uninstall_path_guard 拒绝根目录"; e
 if uninstall_no_mounts /proc; then fail "uninstall_no_mounts 拒绝挂载点"; else pass "uninstall_no_mounts 拒绝挂载点"; fi
 if uninstall_no_mounts /usr/local/etc/xray-manager; then pass "uninstall_no_mounts 接受普通目录"; else fail "uninstall_no_mounts 接受普通目录"; fi
 if BASE_DIR=/tmp/xray-manager-drift uninstall_preflight; then fail "uninstall_preflight 拒绝被改写的 BASE_DIR"; else pass "uninstall_preflight 拒绝被改写的 BASE_DIR"; fi
-
-OT_DIR="$(mktemp -d)"
-otter_generate_cert "${OT_DIR}" "www.apple.com"
-if [ -s "${OT_DIR}/server.crt" ] && [ -s "${OT_DIR}/server.key" ]; then pass "otter 生成 DER 证书"; else fail "otter 生成 DER 证书"; fi
-otter_write_invitation "${OT_DIR}" "1.2.3.4:24444" "www.apple.com" "token-abc" 1
-OT_LINK="$(otter_link_from_invitation "${OT_DIR}" "www.apple.com")"
-case "${OT_LINK}" in otter://*#www.apple.com) pass "otter 链接格式" ;; *) fail "otter 链接格式" ;; esac
-case "${OT_LINK}" in *"=+"*) fail "otter 链接使用 base64url 无填充" ;; *) pass "otter 链接使用 base64url 无填充" ;; esac
-otter_write_server_toml "${OT_DIR}" "24444" "token-abc" 1
-if grep -q 'enable_quic = true' "${OT_DIR}/server.toml"; then pass "otter server.toml 开启 QUIC"; else fail "otter server.toml 开启 QUIC"; fi
-otter_write_server_toml "${OT_DIR}" "24444" "token-abc" 0
-if grep -q 'enable_quic = false' "${OT_DIR}/server.toml" && grep -q 'listen_quic = ""' "${OT_DIR}/server.toml"; then pass "otter server.toml 关闭 QUIC"; else fail "otter server.toml 关闭 QUIC"; fi
-rm -rf "${OT_DIR}"
-
 # --- fake-IP DNS 不应被当作真实解析 ---
 if argo_addr_is_fake_ip 198.18.1.12; then pass "fake-IP 地址被识别为非真实解析"; else fail "fake-IP 地址被识别为非真实解析"; fi
 if argo_addr_is_fake_ip 1.1.1.1; then fail "真实地址不误判为 fake-IP"; else pass "真实地址不误判为 fake-IP"; fi
 
-# --- 2026-12-04 审计整改断言 ---
-if grep -q "OTTER_ALLOW_UPSTREAM" lib/otter.sh; then pass "otter 下载失败关闭"; else fail "otter 下载失败关闭"; fi
-if grep -q "SHA256SUMS" lib/otter.sh; then fail "otter 官方分支不再依赖 SHA256SUMS"; else pass "otter 官方分支不再依赖 SHA256SUMS"; fi
-if grep -q "^NoNewPrivileges=yes" lib/otter.sh; then pass "otter systemd 单元禁止提权"; else fail "otter systemd 单元禁止提权"; fi
-if awk '/^start_service\(\)/,/^}/' lib/service.sh | grep -q "otter_sync_all"; then pass "start_service 同步 otter 侧车"; else fail "start_service 同步 otter 侧车"; fi
 
 
 # --- cloudflared 跟随最新版通道 ---
@@ -311,7 +311,7 @@ if grep -q "pin|latest|sha256" "${ROOT}/lib/install.sh"; then pass "cloudflared 
 if bash "${ROOT}/tests/uninstall-transaction.sh" >/dev/null 2>&1; then pass "卸载隔离失败恢复、未知状态拒绝与共享入口保留"; else fail "卸载事务回归"; fi
 if awk '/^node_tags_by_protocol\(\)/,/^}/' "${ROOT}/lib/core.sh" | grep -q 'sort_by(.key)'; then pass "协议筛选单次 jq"; else fail "协议筛选单次 jq"; fi
 if grep -q 'value="ins" selected' "${ROOT}/interface/index.html"; then pass "网页默认追加式安装"; else fail "网页默认追加式安装"; fi
-_cf_out="$(cloudflared_latest_tag() { printf 2099.2.2; }; CLOUDFLARED_CHANNEL=latest; CLOUDFLARED_ALLOW_TOFU=1; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
+_cf_out="$(cloudflared_latest_tag() { printf 2099.2.2; }; CLOUDFLARED_CHANNEL=latest CLOUDFLARED_ALLOW_TOFU=1; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
 _cf_a="${_cf_out%%|*}"; _cf_r="${_cf_out#*|}"; _cf_b="${_cf_r%%|*}"; _cf_c="${_cf_r#*|}"
 if [ "${_cf_a}" = "2099.2.2" ] && [ -z "${_cf_b}" ] && [ "${_cf_c}" = "tofu" ]; then pass "latest 新版本走 TOFU（空摘要不丢字段）"; else fail "latest 新版本走 TOFU (actual [${_cf_out}])"; fi
 _cf_out="$(cloudflared_latest_tag() { return 1; }; CLOUDFLARED_CHANNEL=latest; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
@@ -323,6 +323,11 @@ if grep -q "1. 安装/更新（代码+组件+配置）" lib/menu.sh; then pass "
 if grep -q "更新项目文件" lib/menu.sh; then fail "菜单不再有独立的更新项目文件"; else pass "菜单不再有独立的更新项目文件"; fi
 if awk '/^update_all\(\)/,/^}/' lib/install.sh | grep -q "MANAGER_CHAIN_UPDATE"; then pass "update_all 先更新代码再装组件"; else fail "update_all 先更新代码再装组件"; fi
 if grep -q "^  core)" lib/cli.sh; then pass "CLI 提供 core 动作"; else fail "CLI 提供 core 动作"; fi
+if grep -q "CLOUDFLARED_ALLOW_TOFU:-0" lib/install.sh; then pass "TOFU 默认关闭（无摘要时回退固定版本）"; else fail "TOFU 默认关闭（无摘要时回退固定版本）"; fi
+if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | awk '/cloudflared_runtime_version_ok/{v=NR} /install_atomic/{i=NR} END{exit !(v>0 && i>0 && v<i)}'; then pass "候选在发布前校验运行版本"; else fail "候选在发布前校验运行版本"; fi
+if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | awk '/cloudflared_record_digest/{r=NR} /install_atomic/{i=NR} END{exit !(r>0 && i>0 && r<i)}'; then pass "TOFU 摘要先落盘再发布"; else fail "TOFU 摘要先落盘再发布"; fi
+if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | grep -q '下载 cloudflared ${version} 失败'; then pass "下载失败路径带错误信息"; else fail "下载失败路径带错误信息"; fi
+if awk '/^cloudflared_runtime_version_ok\(\)/,/^}/' lib/install.sh | grep -Fq 'timeout -s KILL "$seconds"'; then pass "候选版本探测有超时"; else fail "候选版本探测有超时"; fi
 if [ "${FAIL}" -gt 0 ]; then
   printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
   exit 1

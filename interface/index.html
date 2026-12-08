@@ -243,19 +243,6 @@
           <div class="pitem"><label>VLESS+gRPC+Reality <span class="pill">grpt</span></label><input type="text" class="port-input" id="grpt" placeholder="如 8444，或点 🎲 随机" inputmode="numeric"></div>
           <div class="pitem"><label>TUIC v5（官方） <span class="pill">tupt</span></label><input type="text" class="port-input" id="tupt" placeholder="如 11444，或点 🎲 随机" inputmode="numeric"></div>
           <div class="pitem"><label>Hysteria2（官方） <span class="pill">hypt</span></label><input type="text" class="port-input" id="hypt" placeholder="如 11443，或点 🎲 随机" inputmode="numeric"></div>
-          <div class="pitem"><label>Otter <span class="pill">otpt</span></label><input type="text" class="port-input" id="otpt" placeholder="如 24444（侧车进程，需 otter-client 导入）" inputmode="numeric"></div>
-        </div>
-        <div class="row">
-          <label>Otter 显示名称 <span class="pill">ot_name</span></label>
-          <input type="text" id="ot_name" placeholder="可选；留空时使用节点名称或 SNI">
-        </div>
-        <div class="row">
-          <label>Otter QUIC 窗口 <span class="pill">ot_quic_window</span></label>
-          <select id="ot_quic_window">
-            <option value="" selected>自动按内存选择（默认）</option>
-            <option value="default">default · 8 / 32 / 16 MiB</option>
-            <option value="high">high · 16 / 64 / 32 MiB</option>
-          </select>
         </div>
         <div class="row">
           <label>XHTTP 模式 <span class="pill">XM_XHTTP_MODE</span></label>
@@ -908,7 +895,7 @@
       numEnv('mtpt', 'mtpt', envs);
     }
     // 直连协议端口
-    ['vlrt', 'xrpt', 'grpt', 'tupt', 'hypt', 'otpt'].forEach(function (k) { numEnv(k, k, envs); });
+    ['vlrt', 'xrpt', 'grpt', 'tupt', 'hypt'].forEach(function (k) { numEnv(k, k, envs); });
     var cdnOn = val('ws-mode') === 'cdn';
     var argoOn = val('argo') === 'vlpt';
     if (cdnOn) ['wspt', 'xwpt', 'gwpt'].forEach(function (k) { numEnv(k, k, envs); });
@@ -918,10 +905,6 @@
     // Argo（默认 XHTTP；argo_cdn_host/argo_cdn_port 独立于 CDN）
     if (val('tupt')) {
       strEnv('tu_sni', 'tu_sni', envs);
-    }
-    if (val('otpt')) {
-      strEnv('ot_name', 'ot_name', envs);
-      strEnv('ot_quic_window', 'ot_quic_window', envs);
     }
     if (argoOn) {
       numEnv('argo_pt', 'argo_pt', envs);
@@ -1022,7 +1005,7 @@
   function validateForm() {
     var seen = {};
     var errs = [];
-    var portIds = ['vlrt', 'xrpt', 'grpt', 'tupt', 'hypt', 'otpt', 'wspt', 'xwpt', 'gwpt', 'argo_pt', 'mtpt'];
+    var portIds = ['vlrt', 'xrpt', 'grpt', 'tupt', 'hypt', 'wspt', 'xwpt', 'gwpt', 'argo_pt', 'mtpt'];
     portIds.forEach(function (id) {
       var el = $id(id);
       if (!el) return;
@@ -1086,7 +1069,7 @@
     }
     syncArgo(); syncCert(); syncWs(); syncMtp(); syncReality(); syncAdvanced(); syncSub(); syncAction(); syncForm();
     var map = {
-      vlrt: 'vlrt', xrpt: 'xrpt', grpt: 'grpt', tupt: 'tupt', hypt: 'hypt', otpt: 'otpt', ot_name: 'ot_name', ot_quic_window: 'ot_quic_window', XM_XHTTP_MODE: 'xhttp_mode',
+      vlrt: 'vlrt', xrpt: 'xrpt', grpt: 'grpt', tupt: 'tupt', hypt: 'hypt', XM_XHTTP_MODE: 'xhttp_mode',
       wspt: 'wspt', xwpt: 'xwpt', gwpt: 'gwpt', cdn_host: 'cdn_host', cdn_port: 'cdn_port', ws_sni: 'ws_cdn_sni', xw_sni: 'ws_cdn_sni', gw_sni: 'ws_cdn_sni', ws_cdn_sni: 'ws_cdn_sni', cert: 'ws_cert_mode',
       argo_pt: 'argo_pt', argo_transport: 'argo_transport', argo_cdn_host: 'argo_cdn_host', argo_cdn_port: 'argo_cdn_port', endpoint_domain: 'agn', argo_token: 'agk',
       mtpt: 'mtpt', uuid: 'uuid', name: 'name', passwd: 'passwd',

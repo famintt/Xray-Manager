@@ -32,7 +32,6 @@ uninstall_restore_activity() {
       tuic) [ "$active" != 1 ] || start_tuic_service || rc=1 ;;
       hysteria) [ "$active" != 1 ] || start_hysteria_service || rc=1 ;;
       argo) [ "$active" != 1 ] || start_argo_node "$name" || rc=1 ;;
-      otter) [ "$active" != 1 ] || otter_start_node "$name" || rc=1 ;;
       sub) [ "$active" != 1 ] || sub_start || rc=1 ;;
     esac
   done <"$journal/activity"
@@ -63,9 +62,12 @@ uninstall_transaction() (
   acquire_lock || return 1
   # Preflight is deliberately inside the same exclusion as file removal.
   uninstall_preflight || { release_lock; print_err '卸载路径/挂载/服务单元校验失败，保留文件。'; return 1; }
-  tags="$(iter_node_tags)" || { release_lock; return 1; }
   state="$(service_state)"
   case "$state" in 运行中|已停止) ;; *) release_lock; print_err '服务状态未知，取消卸载。'; return 1 ;; esac
+  # Commit legacy retirement before the uninstall journal can restore activity.
+  # A later uninstall failure must leave retired nodes archived and stopped.
+  retire_legacy_otter_nodes || { release_lock; return 1; }
+  tags="$(iter_node_tags)" || { release_lock; return 1; }
   journal_root="$(dirname "$DATA_PLANE_DIR")" || { release_lock; return 1; }
   if [ ! -e "$journal_root" ]; then install -d -m 0700 "$journal_root" || { release_lock; return 1; }; fi
   uninstall_path_guard "$journal_root" "$journal_root" root || { release_lock; return 1; }
@@ -100,12 +102,6 @@ uninstall_transaction() (
     active=0
     aux_pid_alive "$RUNTIME_DIR/$tag.pid" "$CLOUDFLARED_BIN" && active=1
     printf 'argo|%s|%s|\n' "$tag" "$active" >>"$journal/activity"
-    if [ "$(node_value "$tag" protocol)" = otter ]; then
-      active=0; otter_node_running "$tag" && active=1
-      unit="$(otter_service_unit "$tag")"
-      if [ -e "$unit" ]; then uninstall_unit_drift "$unit" && uninstall_capture_unit "${unit##*/}" "$journal" || return 1; paths+=("$unit"); fi
-      printf 'otter|%s|%s|\n' "$tag" "$active" >>"$journal/activity"
-    fi
   done <<<"$tags"
   active=0
   if aux_pid_alive "$(sub_http_pid_file)" "$(command -v darkhttpd || command -v python3 || true)" || aux_pid_alive "$(sub_tunnel_pid_file)" "$CLOUDFLARED_BIN"; then active=1; fi
@@ -135,7 +131,7 @@ uninstall_transaction() (
   fi
   if [ -f "$journal/cron" ]; then awk -v p="$WATCHDOG_TARGET" 'index($0,p)==0' "$journal/cron" >"$journal/cron.new" && crontab "$journal/cron.new" || return 1; fi
   while IFS= read -r tag; do [ -z "$tag" ] || stop_argo_node "$tag" || return 1; done <<<"$tags"
-  otter_stop_all && stop_service && sub_stop || return 1
+  stop_service && sub_stop || return 1
   restore_network_tune || return 1
   if systemd_available; then
     while IFS='|' read -r kind unit active state; do
