@@ -436,18 +436,22 @@ sanitize_permissions
 if ! try_acquire_lock; then
   exit 0
 fi
-ensure_log_rotation
+# v1.5.3：单步失败不再中断整轮。旧写法在 set -e 下遇到一次非零返回就退出，
+# 后面的 argo/订阅/指标与权限收敛全被跳过；改为累积失败码，末尾统一退出。
+rc=0
+ensure_log_rotation || rc=1
 reconcile_state || true
-ensure_singbox
+ensure_singbox || rc=1
 WATCHDOG_AUX_OK=1
 if ! ensure_aux_services; then
   WATCHDOG_AUX_OK=0
+  rc=1
   print_err "watchdog: sidecar 恢复失败（本轮退出码 1），其他保活检查继续。"
 fi
 reapply_net_tune_qdisc || true
-ensure_argo_nodes
+ensure_argo_nodes || rc=1
 ensure_sub || true
-write_metrics_line
-sanitize_permissions
+write_metrics_line || rc=1
+sanitize_permissions || rc=1
 release_lock
-[ "${WATCHDOG_AUX_OK}" = 1 ]
+exit "$rc"
