@@ -126,6 +126,10 @@ check_eq "XHTTP 显式 fast sc" "$(XM_XHTTP_MODE=stream-one XM_XHTTP_SC_MIN_POST
 check_eq "TUIC/HY 不写入 Xray" "$(render_inbound_for_tag p10 2>/dev/null)$(render_inbound_for_tag p11 2>/dev/null)" ""
 render_config
 check_eq "Xray inbounds 数量" "$(jq '.inbounds|length' "${CONFIG_FILE}")" "9"
+check_eq "WS 只协商 HTTP/1.1" "$(jq -c '.inbounds[] | select(.tag=="p4") | .streamSettings.tlsSettings.alpn' "$CONFIG_FILE")" '["http/1.1"]'
+check_eq "XHTTP 可协商 h2 或 HTTP/1.1" "$(jq -c '.inbounds[] | select(.tag=="p5") | .streamSettings.tlsSettings.alpn' "$CONFIG_FILE")" '["h2","http/1.1"]'
+check_eq "gRPC 只协商 h2" "$(jq -c '.inbounds[] | select(.tag=="p6") | .streamSettings.tlsSettings.alpn' "$CONFIG_FILE")" '["h2"]'
+check_eq "Argo 入站仅在回环监听且不附带公网 sockopt" "$(jq '[.inbounds[] | select(.listen=="127.0.0.1" and .streamSettings.security=="none" and (.streamSettings|has("sockopt")|not))] | length' "$CONFIG_FILE")" 3
 if "$XRAY_BIN" run -test -c "${CONFIG_FILE}" >"${BASE_DIR}/xray-test.out" 2>&1; then pass "Xray 配置校验"; else fail "Xray 配置校验: $(tail -3 "${BASE_DIR}/xray-test.out")"; fi
 check_contains "TUIC 配置" "$(cat "${TUIC_CONFIG_FILE}")" '"users"'
 # Hysteria 读 YAML，但配置由 jq 生成（JSON 是合法 YAML 子集）；
@@ -206,7 +210,7 @@ else
   pass "调试产物不落 /tmp"
 fi
 
-if awk '/^prepare_data_plane_permissions\(\)/,/^}/' lib/service.sh | grep -q 'ensure_data_plane_user'; then
+if awk '/^prepare_data_plane_permissions\(\)/,/^}/' lib/service.sh | grep -F 'ensure_data_plane_user' >/dev/null; then
   pass "数据面权限前先建用户"
 else
   fail "prepare_data_plane_permissions 未先 ensure_data_plane_user"
@@ -303,13 +307,13 @@ if grep -qE '^XRAY_VERSION="v25\.' "${ROOT}/metadata/upstream.env"; then pass "x
 if [ "$(grep -c '\[amd64\]="' "${ROOT}/metadata/upstream.env")" -ge 1 ] \
    && grep -qE '^XRAY_VERSION_PLAIN="25\.' "${ROOT}/metadata/upstream.env"; then pass "xray 版本与摘要表同步"; else fail "xray 版本与摘要表同步"; fi
 if declare -F xray_core_version_matches_pin >/dev/null; then pass "xray 内核版本判定函数存在"; else fail "xray 内核版本判定函数存在"; fi
-if awk '/^install_core_locked\(\)/,/^}/' "${ROOT}/lib/install.sh" | grep -q 'xray_core_version_matches_pin'; then pass "安装流程按固定版本跳过重复下载"; else fail "安装流程按固定版本跳过重复下载"; fi
+if awk '/^install_core_locked\(\)/,/^}/' "${ROOT}/lib/install.sh" | grep -F 'xray_core_version_matches_pin' >/dev/null; then pass "安装流程按固定版本跳过重复下载"; else fail "安装流程按固定版本跳过重复下载"; fi
 if grep -qE "^CLOUDFLARED_CHANNEL=.*latest" "${ROOT}/metadata/upstream.env"; then pass "cloudflared 默认通道为 latest"; else fail "cloudflared 默认通道为 latest"; fi
-if awk "/^install_cloudflared_candidate\(\)/,/^}/" "${ROOT}/lib/install.sh" | grep -q cloudflared_record_digest; then pass "TOFU 分支记录摘要"; else fail "TOFU 分支记录摘要"; fi
+if awk "/^install_cloudflared_candidate\(\)/,/^}/" "${ROOT}/lib/install.sh" | grep -F cloudflared_record_digest >/dev/null; then pass "TOFU 分支记录摘要"; else fail "TOFU 分支记录摘要"; fi
 if declare -F cloudflared_resolve_target >/dev/null; then pass "cloudflared 通道解析器存在"; else fail "cloudflared 通道解析器存在"; fi
 if grep -q "pin|latest|sha256" "${ROOT}/lib/install.sh"; then pass "cloudflared 候选接受 pin/latest"; else fail "cloudflared 候选接受 pin/latest"; fi
 if bash "${ROOT}/tests/uninstall-transaction.sh" >/dev/null 2>&1; then pass "卸载隔离失败恢复、未知状态拒绝与共享入口保留"; else fail "卸载事务回归"; fi
-if awk '/^node_tags_by_protocol\(\)/,/^}/' "${ROOT}/lib/core.sh" | grep -q 'sort_by(.key)'; then pass "协议筛选单次 jq"; else fail "协议筛选单次 jq"; fi
+if awk '/^node_tags_by_protocol\(\)/,/^}/' "${ROOT}/lib/core.sh" | grep -F 'sort_by(.key)' >/dev/null; then pass "协议筛选单次 jq"; else fail "协议筛选单次 jq"; fi
 if grep -q 'value="ins" selected' "${ROOT}/interface/index.html"; then pass "网页默认追加式安装"; else fail "网页默认追加式安装"; fi
 _cf_out="$(cloudflared_latest_tag() { printf 2099.2.2; }; CLOUDFLARED_CHANNEL=latest CLOUDFLARED_ALLOW_TOFU=1; cloudflared_resolve_target amd64 cloudflared-linux-amd64 2>/dev/null)"
 _cf_a="${_cf_out%%|*}"; _cf_r="${_cf_out#*|}"; _cf_b="${_cf_r%%|*}"; _cf_c="${_cf_r#*|}"
@@ -321,13 +325,13 @@ if [ "${_cf_c}" = "pin" ]; then pass "latest 查询失败回退固定版本"; el
 # --- 菜单 1 与 7 合并（v1.3.6）---
 if grep -q "1. 安装/更新（代码+组件+配置）" lib/menu.sh; then pass "菜单合并为安装/更新（代码+组件+配置）"; else fail "菜单合并为安装/更新（代码+组件+配置）"; fi
 if grep -q "更新项目文件" lib/menu.sh; then fail "菜单不再有独立的更新项目文件"; else pass "菜单不再有独立的更新项目文件"; fi
-if awk '/^update_all\(\)/,/^}/' lib/install.sh | grep -q "MANAGER_CHAIN_UPDATE"; then pass "update_all 先更新代码再装组件"; else fail "update_all 先更新代码再装组件"; fi
+if awk '/^update_all\(\)/,/^}/' lib/install.sh | grep -F "MANAGER_CHAIN_UPDATE" >/dev/null; then pass "update_all 先更新代码再装组件"; else fail "update_all 先更新代码再装组件"; fi
 if grep -q "^  core)" lib/cli.sh; then pass "CLI 提供 core 动作"; else fail "CLI 提供 core 动作"; fi
 if grep -q "CLOUDFLARED_ALLOW_TOFU:-0" lib/install.sh; then pass "TOFU 默认关闭（无摘要时回退固定版本）"; else fail "TOFU 默认关闭（无摘要时回退固定版本）"; fi
 if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | awk '/cloudflared_runtime_version_ok/{v=NR} /install_atomic/{i=NR} END{exit !(v>0 && i>0 && v<i)}'; then pass "候选在发布前校验运行版本"; else fail "候选在发布前校验运行版本"; fi
 if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | awk '/cloudflared_record_digest/{r=NR} /install_atomic/{i=NR} END{exit !(r>0 && i>0 && r<i)}'; then pass "TOFU 摘要先落盘再发布"; else fail "TOFU 摘要先落盘再发布"; fi
-if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | grep -q '下载 cloudflared ${version} 失败'; then pass "下载失败路径带错误信息"; else fail "下载失败路径带错误信息"; fi
-if awk '/^cloudflared_runtime_version_ok\(\)/,/^}/' lib/install.sh | grep -Fq 'timeout -s KILL "$seconds"'; then pass "候选版本探测有超时"; else fail "候选版本探测有超时"; fi
+if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | grep -F '下载 cloudflared ${version} 失败' >/dev/null; then pass "下载失败路径带错误信息"; else fail "下载失败路径带错误信息"; fi
+if awk '/^cloudflared_runtime_version_ok\(\)/,/^}/' lib/install.sh | grep -F 'timeout -s KILL "$seconds"' >/dev/null; then pass "候选版本探测有超时"; else fail "候选版本探测有超时"; fi
 if [ "${FAIL}" -gt 0 ]; then
   printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
   exit 1

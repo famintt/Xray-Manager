@@ -5,32 +5,18 @@ umask 077
 # 以服务端实际配置为准生成 XHTTP 链接，避免 xm list 时环境变量丢失导致
 # mode / sc* 与服务端不一致。
 xhttp_link_params() {
-  local tag="$1" cfg mode min max buffered extra="{}"
-  cfg=""
+  local tag="$1" params=""
   if [ -r "${CONFIG_FILE:-}" ]; then
-    cfg="$(jq -c --arg tag "$tag" '
-      .inbounds[]? | select(.tag == $tag and .streamSettings.network == "xhttp")
-      | .streamSettings.xhttpSettings // empty
-    ' "${CONFIG_FILE}" 2>/dev/null | head -n1 || true)"
+    params="$(jq -r --arg tag "$tag" '
+      first(.inbounds[]? | select(.tag == $tag and .streamSettings.network == "xhttp") | .streamSettings.xhttpSettings // empty)
+      | (.mode // "auto") + "\t" + ({scMinPostsIntervalMs,scMaxEachPostBytes,scMaxBufferedPosts} | with_entries(select(.value != null)) | tojson)
+    ' "${CONFIG_FILE}" 2>/dev/null || true)"
   fi
-  if [ -n "${cfg}" ]; then
-    mode="$(printf '%s' "${cfg}" | jq -r '.mode // "auto"')"
-    min="$(printf '%s' "${cfg}" | jq -r '.scMinPostsIntervalMs // empty')"
-    max="$(printf '%s' "${cfg}" | jq -r '.scMaxEachPostBytes // empty')"
-    buffered="$(printf '%s' "${cfg}" | jq -r '.scMaxBufferedPosts // empty')"
-    local -a parts=()
-    [ -n "${min}" ] && parts+=("\"scMinPostsIntervalMs\":${min}")
-    [ -n "${max}" ] && parts+=("\"scMaxEachPostBytes\":${max}")
-    [ -n "${buffered}" ] && parts+=("\"scMaxBufferedPosts\":${buffered}")
-    if [ "${#parts[@]}" -gt 0 ]; then
-      local IFS=','
-      extra="{${parts[*]}}"
-    fi
+  if [ -n "$params" ]; then
+    printf '%s\n' "$params"
   else
-    mode="$(xhttp_mode_value)"
-    extra="$(xhttp_extra_json)"
+    printf '%s\t%s\n' "$(xhttp_mode_value)" "$(xhttp_extra_json)"
   fi
-  printf '%s\t%s\n' "${mode}" "${extra}"
 }
 
 xhttp_extra_query() {
@@ -45,20 +31,21 @@ build_share_link() {
   local protocol name port host uuid password username reality_server public_key short_id
   local preferred_domain host_domain ws_path ws_mode cdn_port cdn_sni certificate_path certificate_mode endpoint_domain
   local sni path transport hostpart enc_name xhttp_mode xhttp_extra
-  node_meta_array "$tag"
+  node_meta_array "$tag" || return 1
   protocol="${NODE_META[0]}"; name="${NODE_META[1]}"; port="${NODE_META[2]}"
   uuid="${NODE_META[3]}"; password="${NODE_META[4]}"; public_key="${NODE_META[6]}"
-  short_id="${NODE_META[7]}"; reality_server="${NODE_META[8]}"; preferred_domain="${NODE_META[10]}"
+  short_id="${NODE_META[7]%%,*}"; reality_server="${NODE_META[8]}"; preferred_domain="${NODE_META[10]}"
   host_domain="${NODE_META[11]}"; ws_path="${NODE_META[12]}"; ws_mode="${NODE_META[13]}"
   cdn_port="${NODE_META[14]}"; cdn_sni="${NODE_META[15]}"; certificate_path="${NODE_META[17]}"
   certificate_mode="${NODE_META[16]}"; endpoint_domain="${NODE_META[19]}"; username="${NODE_META[24]}"
-  local direct_host server_ip
-  direct_host="$(manager_env_or_setting "direct_host" "")"
-  server_ip="$(manager_env_or_setting "server_ip" "")"
-  if [ -n "${direct_host}" ]; then public_ip="${direct_host}"
-  elif [ -n "${server_ip}" ]; then public_ip="${server_ip}"
-  else public_ip="${public_ip:-$(get_public_ip)}"; fi
-  host="$(wrap_host "$public_ip")"
+  case "$protocol" in
+    *-reality|tuic-v5|hy2)
+      local configured_host
+      configured_host="$(manager_env_or_setting direct_host)"
+      configured_host="${configured_host:-$(manager_env_or_setting server_ip)}"
+      public_ip="${configured_host:-${public_ip:-$(get_public_ip)}}"
+      host="$(wrap_host "$public_ip")" ;;
+  esac
   path="${ws_path:-/}"
   enc_name="$(url_encode "$name")"
 

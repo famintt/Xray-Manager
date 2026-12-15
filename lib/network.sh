@@ -392,9 +392,9 @@ snapshot_metadata_ports() {
 snapshot_system_ports() {
   [ -n "${_SYSTEM_PORTS:-}" ] && return 0
   if command_exists ss; then
-    _SYSTEM_PORTS="$(ss -ltnuH 2>/dev/null | awk '$1 ~ /^(tcp|tcp6|udp|udp6)$/ { t=$4; sub(/.*:/,"",t); if (t ~ /^[0-9]+$/) print t }' | sort -nu | tr '\n' ' ' || true)"
+    _SYSTEM_PORTS="$(ss -ltnuH 2>/dev/null | awk '$1 ~ /^(tcp|tcp6|udp|udp6)$/ { port=$5; sub(/.*:/,"",port); if (port ~ /^[0-9]+$/) printf "%s ", port }' || true)"
   elif command_exists netstat; then
-    _SYSTEM_PORTS="$(netstat -lntup 2>/dev/null | awk '$1 ~ /^(tcp|tcp6|udp|udp6)$/ { t=$4; sub(/.*:/,"",t); if (t ~ /^[0-9]+$/) print t }' | sort -nu | tr '\n' ' ' || true)"
+    _SYSTEM_PORTS="$(netstat -lntup 2>/dev/null | awk '$1 ~ /^(tcp|tcp6|udp|udp6)$/ { port=$4; sub(/.*:/,"",port); if (port ~ /^[0-9]+$/) printf "%s ", port }' || true)"
   fi
   : "${_SYSTEM_PORTS:=}"
 }

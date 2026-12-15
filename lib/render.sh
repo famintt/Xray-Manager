@@ -12,8 +12,8 @@ rollback_new_node() {
 
 save_node_bundle() {
   local tag="$1" node_json="$2" secret_json="$3"
-  json_set_record "${NODES_FILE}" "$tag" "$node_json"
-  json_set_record "${SECRETS_FILE}" "$tag" "$secret_json"
+  json_set_record "${NODES_FILE}" "$tag" "$node_json" || return 1
+  json_set_record "${SECRETS_FILE}" "$tag" "$secret_json" || return 1
   invalidate_port_caches
 }
 
@@ -90,29 +90,6 @@ xhttp_extra_json() {
   printf '{%s}\n' "${parts[*]}"
 }
 
-xhttp_settings_json() {
-  local path="$1" host="$2" scope="${3:-direct}"
-  xhttp_extra_json | jq -c --arg p "${path}" --arg h "${host}" --arg mode "$(xhttp_mode_value "${scope}")" \
-    '{path:$p,host:$h,mode:$mode} + .'
-}
-
-# 与 sbm 的 tcp_fast_open/tcp_keep_alive 对齐；BBR 仅在内核实际可用时写入，
-# 避免精简 NAT 内核因不存在的拥塞算法导致 Xray 拒绝启动。
-_xray_sockopt_json() {
-  if [ -n "${_XRAY_SOCKOPT_CACHE:-}" ]; then
-    printf '%s' "${_XRAY_SOCKOPT_CACHE}"
-    return 0
-  fi
-  local available
-  available="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
-  if printf '%s' "${available}" | grep -qw bbr; then
-    _XRAY_SOCKOPT_CACHE='{"tcpFastOpen":true,"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15,"tcpCongestion":"bbr"}'
-  else
-    _XRAY_SOCKOPT_CACHE='{"tcpFastOpen":true,"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}'
-  fi
-  printf '%s' "${_XRAY_SOCKOPT_CACHE}"
-}
-
 # ---------------------------------------------------------------------------
 # 拓扑校验：渲染前用纯 shell 检查节点集合，不依赖 Xray 二进制，
 # 把“端口冲突 / 协议非法 / 端口越界 / 单例协议重复 / Argo 模式非法”
@@ -132,7 +109,9 @@ xray_topology_rows() {
 
 xray_protocol_supported() {
   case "$1" in
-    vless-*) return 0 ;;
+    vless-reality|vless-xhttp-reality|vless-grpc-reality) return 0 ;;
+    vless-ws-cdn|vless-xhttp-cdn|vless-grpc-cdn) return 0 ;;
+    vless-ws-argo|vless-xhttp-argo|vless-grpc-argo) return 0 ;;
     tuic-v5|hy2) return 0 ;;
     *) return 1 ;;
   esac
@@ -154,7 +133,7 @@ xray_validate_topology() {
     case "${port}" in
       ''|*[!0-9]*) print_err "拓扑校验：节点 ${tag} 的端口 ${port:-<空>} 不是数字。"; failed=1; continue ;;
     esac
-    if [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
+    if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${port}" -gt 65535 ]; then
       print_err "拓扑校验：节点 ${tag} 的端口 ${port} 超出 1-65535。"
       failed=1
       continue
@@ -190,7 +169,7 @@ xray_validate_topology() {
 }
 
 render_config() {
-  local inbounds_json tmp tags level outbound_sockopt
+  local tmp level
   if ! retire_legacy_otter_nodes; then
     print_err "旧 Otter 退役未完成，拒绝生成配置。"
     return 1
@@ -198,37 +177,14 @@ render_config() {
   if ! xray_validate_topology; then
     return 1
   fi
-  if ! tags="$(iter_node_tags)"; then
-    print_err "读取节点列表失败。"
-    return 1
-  fi
-  if ! inbounds_json="$(
-    while IFS= read -r tag; do
-      [ -n "${tag}" ] || continue
-      render_inbound_for_tag "${tag}" || exit 1
-    done <<<"$tags"
-  )"; then
-    print_err "生成 Xray 入站配置失败。"
-    return 1
-  fi
-  if [ -n "${inbounds_json}" ]; then
-    inbounds_json="$(printf '%s\n' "${inbounds_json}" | jq -s '.')" || return 1
-  else
-    inbounds_json='[]'
-  fi
   level="$(manager_env_or_setting "log_level" "warning")"
   case "${level}" in
     debug|info|warning|error|none) ;;
     *) level="warning" ;;
   esac
-  tmp="$(mktemp "${BASE_DIR}/.config.XXXXXX")"
+  tmp="$(mktemp "${BASE_DIR}/.config.XXXXXX")" || return 1
   local cfg_tmp="${tmp}.json"
-  outbound_sockopt="$(_xray_sockopt_json)"
-  if ! jq -n --argjson inbounds "${inbounds_json}" --arg level "${level}" --argjson outbound_sockopt "${outbound_sockopt}" '{
-    log: { loglevel: $level },
-    inbounds: $inbounds,
-    outbounds: [{ protocol: "freedom", tag: "direct", streamSettings: { sockopt: $outbound_sockopt } }]
-  }' >"${cfg_tmp}"; then
+  if ! xray_render_json "" "$level" >"${cfg_tmp}"; then
     rm -f "${tmp}" "${cfg_tmp}"; print_err "写入 Xray 配置失败。"; return 1
   fi
   if ! xray_validate_config "${cfg_tmp}"; then
@@ -244,9 +200,9 @@ render_config() {
     print_err "Xray 配置校验失败，已拒绝覆盖现有配置。"
     return 1
   fi
-  chmod 600 "${cfg_tmp}"
+  chmod 600 "${cfg_tmp}" || { rm -f "${tmp}" "${cfg_tmp}"; return 1; }
   render_aux_configs || { rm -f "${tmp}" "${cfg_tmp}"; print_err "生成 TUIC/Hysteria2 配置失败。"; return 1; }
-  mv "${cfg_tmp}" "${CONFIG_FILE}"
+  mv "${cfg_tmp}" "${CONFIG_FILE}" || { rm -f "${tmp}" "${cfg_tmp}"; return 1; }
   rm -f "${tmp}"
 }
 
@@ -272,81 +228,63 @@ node_meta() {
 }
 
 node_meta_array() {
-  local tag="$1" i=0 _f
-  NODE_META=()
-  while IFS= read -r _f; do
-    NODE_META[i++]="${_f%$'\r'}"
-    [ "$i" -ge 25 ] && break
-  done < <(node_meta "$tag")
-  while [ "$i" -lt 25 ]; do NODE_META[i++]=""; done
+  mapfile -t NODE_META < <(node_meta "$1")
+  [ "${#NODE_META[@]}" -eq 25 ] || return 1
+  NODE_META=("${NODE_META[@]%$'\r'}")
 }
 
-_vless_inbound() {
-  local tag="$1" name="$2" port="$3" uuid="$4" network="$5" security="$6"
-  local sni="$7" path="$8" private_key="$9" short_id="${10}" cert_file="${11}" key_file="${12}" flow="${13}" xhttp_scope="${14:-direct}"
-  # XR-09：Argo 入站只有 cloudflared 回源会连，默认只绑本机回环；
-  # 直连/Reality/CDN 走公网口。listen_addr 由调用方按传输决定。
-  local listen_addr="${15:-0.0.0.0}"
-  local short_ids_json='[]' alpn_json='["h2","http/1.1"]' stream='{}' client='{}'
-  [ -n "${flow}" ] && client="$(jq -n --arg u "$uuid" --arg n "$name" --arg f "$flow" '{id:$u,name:$n,flow:$f}')" || client="$(jq -n --arg u "$uuid" --arg n "$name" '{id:$u,name:$n}')"
-  [ -n "${short_id}" ] && short_ids_json="$(printf '%s' "$short_id" | jq -R 'split(",")|map(select(.!=""))')"
-  case "${network}" in
-    ws) stream="$(jq -n --arg p "$path" '{network:"ws",wsSettings:{path:$p}}')" ;;
-    xhttp) stream="$(jq -n --argjson xs "$(xhttp_settings_json "$path" "$sni" "$xhttp_scope")" '{network:"xhttp",xhttpSettings:$xs}')" ;;
-    grpc) stream="$(jq -n --arg p "${path#/}" '{network:"grpc",grpcSettings:{serviceName:$p}}')" ;;
-    tcp|raw) stream='{"network":"tcp"}' ;;
-    *) stream='{"network":"tcp"}' ;;
-  esac
-  # sockopt 属于 outbound streamSettings，仅保留在 render_config 的 outbounds[] 中。
-  if [ "${security}" = "reality" ]; then
-    stream="$(printf '%s' "$stream" | jq --arg sni "$sni" --arg pk "$private_key" --argjson sids "$short_ids_json" '. + {security:"reality",realitySettings:{show:false,dest:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$pk,shortIds:$sids}}')"
-  elif [ "${security}" = "tls" ]; then
-    [ "${network}" = "grpc" ] && alpn_json='["h2"]'
-    stream="$(printf '%s' "$stream" | jq --arg sni "$sni" --arg cf "$cert_file" --arg kf "$key_file" --argjson alpn "$alpn_json" '. + {security:"tls",tlsSettings:{serverName:$sni,alpn:$alpn,certificates:[{certificateFile:$cf,keyFile:$kf}]}}')"
-  else
-    stream="$(printf '%s' "$stream" | jq '. + {security:"none"}')"
-  fi
-  jq -n --arg tag "$tag" --arg listen_addr "$listen_addr" --argjson port "$port" --argjson client "$client" --argjson stream "$stream" '{
-    tag:$tag, listen:$listen_addr, port:$port, protocol:"vless",
-    settings:{clients:[$client],decryption:"none"},
-    streamSettings:$stream
-  }'
+xray_render_json() {
+  local only="$1" level="${2:-warning}" allowed fastopen bbr=false
+  allowed="$(sysctl -n net.ipv4.tcp_allowed_congestion_control 2>/dev/null || true)"
+  if [[ " $allowed " == *' bbr '* ]]; then bbr=true; fi
+  fastopen="$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || true)"
+  [[ "$fastopen" =~ ^[0-9]{1,9}$ ]] || fastopen=0
+  jq -n --rawfile nodes "$NODES_FILE" --rawfile secrets "$SECRETS_FILE" \
+    --arg only "$only" --arg level "$level" --arg mode "$(xhttp_mode_value)" --argjson extra "$(xhttp_extra_json)" \
+    --argjson bbr "$bbr" --argjson client_tfo "$((10#$fastopen & 1))" --argjson server_tfo "$((10#$fastopen & 2))" '
+    def sockopt($tfo):
+      {tcpKeepAliveIdle:30, tcpKeepAliveInterval:15}
+      + (if $tfo > 0 then {tcpFastOpen:true} else {} end)
+      + (if $bbr then {tcpCongestion:"bbr"} else {} end);
+    def transport($network; $path; $sni):
+      {network:$network} +
+      (if $network == "ws" then {wsSettings:{path:$path}}
+       elif $network == "grpc" then {grpcSettings:{serviceName:($path|ltrimstr("/"))}}
+       elif $network == "xhttp" then {xhttpSettings:({path:$path,host:$sni,mode:$mode} + $extra)}
+       elif $network == "tcp" then {} else error("invalid transport") end);
+    def alpn($network):
+      if $network == "ws" then ["http/1.1"] elif $network == "grpc" then ["h2"] else ["h2","http/1.1"] end;
+    def inbound($tag; $node; $secret):
+      if $node.protocol == "tuic-v5" or $node.protocol == "hy2" then empty
+      elif ($secret.uuid // "") == "" then error("missing UUID for \($tag)")
+      else
+        ($node.protocol | split("-")) as $parts |
+        ($parts[-1]) as $kind |
+        (if $node.protocol == "vless-reality" then "tcp" else $parts[1] end) as $network |
+        (if $kind == "reality" then $node.reality_server
+         elif $kind == "cdn" then (if ($node.cdn_sni // "") == "" then $node.preferred_domain else $node.cdn_sni end)
+         elif $kind == "argo" then "" else error("invalid protocol") end) as $sni |
+        ({id:$secret.uuid,name:($node.name // "")} + (if $network == "tcp" then {flow:"xtls-rprx-vision"} else {} end)) as $client |
+        (if $kind == "reality" then
+           {security:"reality",sockopt:sockopt($server_tfo),realitySettings:{show:false,dest:($sni+":443"),xver:0,
+             serverNames:[$sni],privateKey:$secret.private_key,shortIds:($node.short_id | split(",") | map(select(.!="")))}}
+         elif $kind == "cdn" then
+           {security:"tls",sockopt:sockopt($server_tfo),tlsSettings:{serverName:$sni,alpn:alpn($network),enableSessionResumption:true,
+             certificates:[{certificateFile:$node.certificate_path,keyFile:$node.key_path}]}}
+         else {security:"none"} end) as $security |
+        {tag:$tag, listen:(if $kind == "argo" then "127.0.0.1" else "0.0.0.0" end), port:($node.port|tonumber), protocol:"vless",
+         settings:{clients:[$client],decryption:"none"},streamSettings:(transport($network; ($node.ws_path // ""); $sni) + $security)}
+      end;
+    ($nodes | fromjson) as $records | ($secrets | fromjson) as $credentials |
+    if ($records | type) != "object" or ($credentials | type) != "object" then error("invalid node data")
+    elif $only != "" then inbound($only; $records[$only]; $credentials[$only])
+    else {log:{loglevel:$level},
+          inbounds:[($records | keys[]) as $tag | inbound($tag; $records[$tag]; $credentials[$tag])],
+          outbounds:[{protocol:"freedom",tag:"direct",streamSettings:{sockopt:sockopt($client_tfo)}}]}
+    end'
 }
 
 render_inbound_for_tag() {
-  local tag="$1" protocol name port uuid password private_key public_key short_id
-  local reality_server tls_server preferred_domain host_domain ws_path ws_mode cdn_port cdn_sni
-  local certificate_path key_path endpoint_domain argo_mode up_mbps down_mbps flow network security sni path
-  node_meta_array "$tag"
-  protocol="${NODE_META[0]}"; name="${NODE_META[1]}"; port="${NODE_META[2]}"
-  uuid="${NODE_META[3]}"; password="${NODE_META[4]}"; private_key="${NODE_META[5]}"
-  public_key="${NODE_META[6]}"; short_id="${NODE_META[7]}"; reality_server="${NODE_META[8]}"
-  tls_server="${NODE_META[9]}"; preferred_domain="${NODE_META[10]}"; host_domain="${NODE_META[11]}"
-  ws_path="${NODE_META[12]}"; ws_mode="${NODE_META[13]}"; cdn_port="${NODE_META[14]}"
-  cdn_sni="${NODE_META[15]}"; certificate_path="${NODE_META[17]}"; key_path="${NODE_META[18]}"
-  endpoint_domain="${NODE_META[19]}"; argo_mode="${NODE_META[20]}"
-  case "$protocol" in
-    vless-reality)
-      _vless_inbound "$tag" "$name" "$port" "$uuid" tcp reality "$reality_server" "" "$private_key" "$short_id" "" "" "xtls-rprx-vision" ;;
-    vless-xhttp-reality)
-      _vless_inbound "$tag" "$name" "$port" "$uuid" xhttp reality "$reality_server" "$ws_path" "$private_key" "$short_id" "" "" "" "direct" ;;
-    vless-grpc-reality)
-      _vless_inbound "$tag" "$name" "$port" "$uuid" grpc reality "$reality_server" "$ws_path" "$private_key" "$short_id" "" "" "" ;;
-    vless-ws-cdn|vless-xhttp-cdn|vless-grpc-cdn)
-      network="${protocol#vless-}"; network="${network%-cdn}"
-      sni="${cdn_sni:-$preferred_domain}"
-      _vless_inbound "$tag" "$name" "$port" "$uuid" "$network" tls "$sni" "$ws_path" "" "" "$certificate_path" "$key_path" "" "cdn" ;;
-    vless-ws-argo|vless-xhttp-argo|vless-grpc-argo)
-      network="${protocol#vless-}"; network="${network%-argo}"
-      # Quick Tunnel restarts allocate a different Host after this config is
-      # rendered. Do not pin the loopback-only origin to the previous hostname.
-      # The public link still uses the current endpoint for TLS SNI and Host.
-      sni=''
-      # XR-09：无 TLS 的 Argo 入站不得对公网裸奔（UUID 认证不足以防扫描/爆破）。
-      _vless_inbound "$tag" "$name" "$port" "$uuid" "$network" none "$sni" "$ws_path" "" "" "" "" "" "argo" "127.0.0.1" ;;
-    tuic-v5|hy2)
-      # 官方 TUIC v5 / Hysteria2 由 sidecar 核心处理，不写入 Xray 配置。
-      return 0 ;;
-    *) print_warn "未知 Xray 协议：${protocol}"; return 1 ;;
-  esac
+  [ -n "$1" ] || return 1
+  xray_render_json "$1"
 }

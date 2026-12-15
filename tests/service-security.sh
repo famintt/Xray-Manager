@@ -10,7 +10,7 @@ for cmd in jq python3 stat getent ss; do
   command -v "$cmd" >/dev/null || { echo "SKIP: missing $cmd"; exit 0; }
 done
 DATA_PLANE_USER="${XM_TEST_DATA_USER:-nobody}"
-DATA_PLANE_GROUP="${XM_TEST_DATA_GROUP:-nogroup}"
+DATA_PLANE_GROUP="${XM_TEST_DATA_GROUP:-$(id -gn "$DATA_PLANE_USER" 2>/dev/null || printf nogroup)}"
 id -u "$DATA_PLANE_USER" >/dev/null 2>&1 && getent group "$DATA_PLANE_GROUP" >/dev/null || {
   echo 'SKIP: choose an existing unprivileged user/group with XM_TEST_DATA_USER/GROUP'; exit 0;
 }

@@ -43,9 +43,10 @@ pkg_install() {
 }
 
 required_commands() {
-  # unzip 不是硬性依赖：官方发布包是 .tar.gz，只有上游改用 .zip 时才需要，
-  # 在解包处按需检查（Debian 11 等 EOL 系统装不上 unzip，实测会卡住安装）。
-  printf '%s\n' curl tar jq openssl awk sed grep find head mktemp install nohup tr hostname kill rm mv chmod cat cp flock stat sort timeout
+  printf '%s\n' curl tar jq openssl awk sed grep find head mktemp install nohup tr hostname kill rm mv chmod cat cp flock stat sort timeout ss
+  if ! command_exists python3 && ! command_exists bsdtar; then
+    printf '%s\n' unzip
+  fi
   if systemd_available; then
     printf '%s\n' systemctl
   elif openrc_available; then
@@ -58,7 +59,6 @@ deps_present() {
   while IFS= read -r cmd; do
     command_exists "${cmd}" || return 1
   done < <(required_commands)
-  command_exists ss || command_exists netstat || return 1
   return 0
 }
 
@@ -90,10 +90,6 @@ verify_runtime_prereqs() {
   while IFS= read -r cmd; do
     command_exists "${cmd}" || missing+=("${cmd}")
   done < <(required_commands)
-
-  if ! command_exists ss && ! command_exists netstat; then
-    missing+=("ss/netstat")
-  fi
 
   if [ "${#missing[@]}" -gt 0 ]; then
     fatal "缺少必要命令：${missing[*]}"

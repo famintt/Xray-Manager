@@ -10,11 +10,11 @@ env_port() {
   if [ -z "$__env_value" ]; then
     return 1
   fi
-  if ! [[ "$__env_value" =~ ^[0-9]+$ ]] || [ "$__env_value" -lt 1 ] || [ "$__env_value" -gt 65535 ]; then
+  if ! [[ "$__env_value" =~ ^[0-9]{1,5}$ ]] || [ "$__env_value" -lt 1 ] || [ "$__env_value" -gt 65535 ]; then
     print_warn "环境变量 ${__env_key} 不是有效端口（1-65535）：${__env_value}，已忽略。"
     return 1
   fi
-  printf '%s' "$__env_value"
+  printf '%d' "$((10#$__env_value))"
 }
 
 auto_has_node_env() {

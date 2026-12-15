@@ -7,12 +7,15 @@ resolve_short_ids() {
   local -a tokens
   [ -n "${raw}" ] || return 1
   raw="$(printf '%s' "${raw}" | tr -d ' \r\n')"
+  [[ "$raw" != *, ]] || return 1
   IFS=',' read -r -a tokens <<<"${raw}"
   for tok in "${tokens[@]}"; do
     if [[ "${tok}" =~ ^[0-9a-fA-F]+$ ]] && [ $((${#tok} % 2)) -eq 0 ] &&
-      [ "${#tok}" -ge 2 ] && [ "${#tok}" -le 32 ]; then
+      [ "${#tok}" -ge 2 ] && [ "${#tok}" -le 16 ]; then
       [ -n "${out}" ] && out="${out},"
       out="${out}${tok,,}"
+    else
+      return 1
     fi
   done
   [ -n "${out}" ] || return 1
@@ -37,18 +40,24 @@ tls_sni_auto() {
     # A07：原实现把结果写进 shell 变量，而调用点在 $(...) 子 shell 里，
     # 赋值出不了子 shell，一次 rep 会重复探测 4-8 次（每次 10-60 秒）。
     # 缓存落盘后同一轮所有 SNI 复用一次探测结果。
-    local cache_file="${RUNTIME_DIR}/tls_sni_auto.cache" cached=""
+    local cache_file="${RUNTIME_DIR}/tls_sni_auto.cache" cached="" modified now
     if [ -f "${cache_file}" ]; then
-      cached="$(tr -d ' \r\n' <"${cache_file}" 2>/dev/null || true)"
+      modified="$(stat -c %Y "$cache_file" 2>/dev/null || true)"
+      now="$(date +%s)"
+      if [[ "$modified" =~ ^[0-9]{1,12}$ ]] && (( now >= modified && now - modified < 600 )); then
+        IFS= read -r cached <"$cache_file" || true
+      fi
     fi
     if [ -n "${cached}" ]; then
       printf '%s' "${cached}"
       return 0
     fi
     print_info "正在检测 TLS SNI（TLS 1.3 + HTTP/2，自签证书）..." >&2
-    cached="$(detect_sni_best 2>/dev/null || printf '%s' "${fallback}")"
-    [ -n "${cached}" ] || cached="${fallback}"
-    printf '%s' "${cached}" >"${cache_file}" 2>/dev/null || true
+    if ! cached="$(detect_sni_best 2>/dev/null)" || [ -z "$cached" ]; then
+      printf '%s' "$fallback"
+      return 0
+    fi
+    printf '%s\n' "${cached}" >"${cache_file}" 2>/dev/null || true
     print_info "TLS SNI 检测结果：${cached}（已缓存，rep 时可用 cert=self 复用）" >&2
     printf '%s' "${cached}"
     ;;
@@ -94,7 +103,13 @@ auto_cert_bundle() {
 }
 
 auto_reality_keys() {
-  local key_output
+  local key_output requested_ids
+  requested_ids="$(env_var short_ids)"
+  if [ -n "$requested_ids" ]; then
+    AUTO_SHORT_ID="$(resolve_short_ids "$requested_ids")" || { print_err 'short_ids 每项须为 2–16 位偶数长度的十六进制串。'; return 1; }
+  else
+    AUTO_SHORT_ID="$(generate_hex 4)" || return 1
+  fi
   if [ -z "${AUTO_REALITY_PRIVATE:-}" ] || [ -z "${AUTO_REALITY_PUBLIC:-}" ]; then
     key_output="$("${XRAY_BIN}" x25519 2>/dev/null || "${XRAY_BIN}" generate reality-keypair 2>/dev/null || true)"
     AUTO_REALITY_PRIVATE="$(printf '%s\n' "$key_output" | sed -n 's/^Private[Kk]ey:[[:space:]]*//p; s/^Private key:[[:space:]]*//p' | head -n1)"
@@ -102,9 +117,6 @@ auto_reality_keys() {
     [ -n "${AUTO_REALITY_PRIVATE}" ] && [ -n "${AUTO_REALITY_PUBLIC}" ] || return 1
     set_setting "reality_private" "${AUTO_REALITY_PRIVATE}" || return 1
     set_setting "reality_public" "${AUTO_REALITY_PUBLIC}" || return 1
-  fi
-  if ! AUTO_SHORT_ID="$(resolve_short_ids "$(env_var "short_ids")")"; then
-    AUTO_SHORT_ID="$(generate_hex 4)"
   fi
 }
 

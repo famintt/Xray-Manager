@@ -67,32 +67,30 @@ EOF
 }
 
 detect_sni_best() {
-  local host t best="" best_t="999" tmp f i=0 pid
+  local host result best tmp index=0 pid
   local -a pids=()
   command -v curl >/dev/null 2>&1 || return 1
   tmp="$(mktemp -d 2>/dev/null)" || return 1
   while IFS= read -r host; do
     [ -n "${host}" ] || continue
     (
-      t="$(curl -fsS --http2 --tlsv1.3 -o /dev/null --connect-timeout 3 --max-time 6 \
-        -w '%{time_appconnect}' "https://${host}" 2>/dev/null || true)"
-      printf '%s\t%s\n' "${host}" "${t}" >"${tmp}/${i}"
+      if result="$(curl -fsS --head --http2 --tlsv1.3 -o /dev/null --connect-timeout 3 --max-time 6 \
+        -w '%{time_appconnect}\t%{http_version}' "https://${host}" 2>/dev/null)"; then
+        printf '%s\t%s\n' "${host}" "${result}" >"${tmp}/${index}"
+      fi
     ) &
     pids+=("$!")
-    i=$((i + 1))
+    index=$((index + 1))
   done < <(sni_candidates)
   for pid in "${pids[@]}"; do
     wait "${pid}" 2>/dev/null || true
   done
-  for f in "${tmp}"/*; do
-    [ -f "${f}" ] || continue
-    IFS=$'\t' read -r host t <"${f}" || continue
-    [[ "${t}" =~ ^[0-9]+([.][0-9]+)?$ ]] || continue
-    if awk -v a="${t}" -v b="${best_t}" 'BEGIN { exit !(a < b) }'; then
-      best="${host}"
-      best_t="${t}"
-    fi
-  done
+  best="$(LC_ALL=C awk -F '\t' '
+    NF == 3 && $3 == "2" && $2 ~ /^[0-9]+([.][0-9]+)?$/ && $2+0 > 0 && (!fastest || $2+0 < fastest) {
+      fastest=$2+0; host=$1
+    }
+    END {print host}
+  ' "${tmp}"/* 2>/dev/null </dev/null || true)"
   rm -rf -- "${tmp}"
   [ -n "${best}" ] || return 1
   printf '%s' "${best}"
