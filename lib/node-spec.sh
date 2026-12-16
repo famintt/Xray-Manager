@@ -49,11 +49,8 @@ auto_collect_specs() {
     printf '%s %s\n' "${proto}" "${port}"
   done
   if auto_argo_requested; then
-    raw="$(env_var "argo_pt")"
-    if [ -z "${raw}" ]; then
-      port=8001
-    elif ! port="$(env_port "argo_pt")"; then
-      print_err "环境变量 argo_pt=${raw} 不是有效端口。"
+    if ! port="$(auto_argo_local_port)"; then
+      print_err "环境变量 argo_pt=$(env_var "argo_pt") 不是有效端口。"
       return 1
     fi
     printf '%s %s\n' "vless-$(auto_argo_transport)-argo" "${port}"
@@ -73,8 +70,46 @@ auto_argo_requested() {
   v="$(env_var "argo")"
   case "${v,,}" in
   vlpt | vless | true | 1 | yes) return 0 ;;
-  *) return 1 ;;
+  *)
+    # argo=2-65535：启用 Argo，并直接使用该数字作为本地端口。
+    if [[ "${v}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "${v}" -ge 2 ] && [ "${v}" -le 65535 ]; then
+      return 0
+    fi
+    return 1
+    ;;
   esac
+}
+
+# Argo 本地端口：argo=2-65535 数字时用该值；其次显式 argo_pt；默认 8001。
+# 8001 已被占用（例如同机 mihomo 节点监听 8001）时，自动回退到 8002-8050
+# 的首个空闲端口，避免整批自动安装因单端口冲突被撤销。显式指定的端口
+# 不在此静默改写，仍由安装阶段的自检报告冲突。
+auto_argo_local_port() {
+  local v candidate
+  v="$(env_var "argo")"
+  if [[ "${v}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "${v}" -ge 2 ] && [ "${v}" -le 65535 ]; then
+    printf '%s' "${v}"
+    return 0
+  fi
+  v="$(env_var "argo_pt")"
+  if [ -n "${v}" ]; then
+    if ! [[ "${v}" =~ ^[0-9]{1,5}$ ]] || [ "$((10#${v}))" -lt 1 ] || [ "$((10#${v}))" -gt 65535 ]; then
+      return 1
+    fi
+    printf '%d' "$((10#${v}))"
+    return 0
+  fi
+  if declare -F port_available >/dev/null 2>&1 && ! port_available 8001; then
+    for candidate in {8002..8050}; do
+      if port_available "${candidate}"; then
+        print_warn "默认 Argo 本地端口 8001 已被占用，改用 ${candidate}。"
+        printf '%s' "${candidate}"
+        return 0
+      fi
+    done
+    print_warn "默认 Argo 本地端口 8001 已被占用，且 8002-8050 无空闲端口，继续使用 8001。"
+  fi
+  printf '8001'
 }
 
 auto_argo_transport() {

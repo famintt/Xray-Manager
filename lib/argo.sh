@@ -442,11 +442,25 @@ launch_cloudflared() {
   CLOUDFLARED_LAST_PID="$!"
 }
 
-# A Quick Tunnel API response can transiently omit its id. Retry only this
-# pre-registration failure, at most three times, under one readiness deadline.
+# 快速隧道分配阶段的可重试失败签名：Cloudflare API 限流（429）或瞬时网络错误
+# 表现为 "failed to request quick Tunnel" / "Too Many Requests"；空响应则让
+# cloudflared 报 "failed to parse quick Tunnel ID"。已拿到域名、进入边缘注册或
+# DNS 核验阶段的失败不在此重试，交给共享 deadline 与 DNS 核验处理。
+argo_quick_retryable_failure() {
+  local log_file="$1"
+  grep -Eqi 'failed to (parse|request) quick Tunnel|[Tt]oo [Mm]any [Rr]equests' "${log_file}" 2>/dev/null
+}
+
+# Quick Tunnel 分配可在 API 429/连接抖动后自愈，也可返回不含 id 的空响应。
+# 仅对这类分配前失败重试：默认最多 5 次尝试，退避 2→4→8→16 秒（可由
+# XM_ARGO_QUICK_MAX_ATTEMPTS / XM_ARGO_QUICK_RETRY_DELAY 覆盖），总时长仍受
+# 调用方唯一的就绪 deadline 约束；退避被压缩到剩余期限前 1 秒以保留最后一次机会。
 start_quick_argo_verified() {
   local log_file="$1" pid_file="$2" port="$3" timeout="${4:-60}"
-  local deadline now remaining attempt=0 domain pid
+  local deadline now remaining attempt=0 domain pid wait_s
+  local max_attempts="${XM_ARGO_QUICK_MAX_ATTEMPTS:-5}" retry_delay="${XM_ARGO_QUICK_RETRY_DELAY:-2}"
+  [[ "${max_attempts}" =~ ^[1-9][0-9]*$ ]] || max_attempts=5
+  [[ "${retry_delay}" =~ ^[1-9][0-9]*$ ]] || retry_delay=2
   now="$(argo_clock_seconds)"; deadline=$((now + timeout))
   while :; do
     now="$(argo_clock_seconds)"; remaining=$((deadline - now))
@@ -460,12 +474,18 @@ start_quick_argo_verified() {
       printf '%s' "$domain"; return 0
     fi
     cleanup_argo_pid "$pid_file" || return 1
-    if [ "$attempt" -ge 3 ] || ! grep -qF 'failed to parse quick Tunnel ID' "$log_file"; then return 1; fi
+    [ "$attempt" -lt "$max_attempts" ] || return 1
+    argo_quick_retryable_failure "$log_file" || return 1
+    cp -- "$log_file" "${log_file}.attempt-${attempt}" || return 1
     now="$(argo_clock_seconds)"; remaining=$((deadline - now))
     [ "$remaining" -gt 1 ] || return 1
-    cp -- "$log_file" "${log_file}.attempt-${attempt}" || return 1
-    print_warn "临时隧道 API 返回了无效标识，在剩余 ${remaining}s 内重试（${attempt}/3）。"
-    sleep 1
+    wait_s="${retry_delay}"
+    [ "${wait_s}" -lt "${remaining}" ] || wait_s=$((remaining - 1))
+    [ "${wait_s}" -ge 1 ] || return 1
+    print_warn "临时隧道分配暂时失败（第 ${attempt}/${max_attempts} 次，剩余 ${remaining}s），${wait_s}s 后重试。"
+    sleep "${wait_s}"
+    retry_delay=$((retry_delay * 2))
+    [ "${retry_delay}" -le 30 ] || retry_delay=30
   done
 }
 

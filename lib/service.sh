@@ -252,8 +252,8 @@ data_plane_listener_ready() {
 }
 
 await_data_plane_listener() {
-  local pid="$1" transport="$2" port="$3" tries="${4:-${XM_READINESS_RETRIES:-3}}" attempt
-  [[ "${tries}" =~ ^[1-9][0-9]*$ ]] || tries=3
+  local pid="$1" transport="$2" port="$3" tries="${4:-${XM_READINESS_RETRIES:-10}}" attempt
+  [[ "${tries}" =~ ^[1-9][0-9]*$ ]] || tries=10
   for ((attempt=1; attempt<=tries; attempt++)); do
     kill -0 "${pid}" 2>/dev/null || return 1
     data_plane_listener_ready "${pid}" "${transport}" "${port}" && return 0
@@ -729,14 +729,15 @@ reload_service() {
   return 0
 }
 
-# P3：等待一组 TCP 端口可探活（就绪自检核心，XM_READINESS_RETRIES 次重试，
-# 每次探活 1s 超时、间隔 1s）。UDP 节点不在此列（见 verify_data_plane_ready）。
+# P3：等待一组 TCP 端口可探活（就绪自检核心，XM_READINESS_RETRIES 次尝试，
+# 默认 10 次以覆盖慢机冷启动；每次探活 1s 超时、间隔 1s）。
+# UDP 节点不在此列（见 verify_data_plane_ready）。
 await_tcp_ports() {
-  local host="$1" ports="$2" tries="${3:-${XM_READINESS_RETRIES:-3}}"
+  local host="$1" ports="$2" tries="${3:-${XM_READINESS_RETRIES:-10}}"
   local attempt port all_ok job
   local -a port_list=() jobs=()
   [ -n "${ports}" ] || return 0
-  [[ "${tries}" =~ ^[1-9][0-9]*$ ]] || tries=3
+  [[ "${tries}" =~ ^[1-9][0-9]*$ ]] || tries=10
   for port in ${ports}; do
     [[ "${port}" =~ ^[0-9]+$ ]] && port_list+=("${port}")
   done
@@ -763,6 +764,8 @@ await_tcp_ports() {
       done
     fi
     [ "${all_ok}" = 1 ] && return 0
+    # 最后一次失败后不再白等 1 秒，尽快把失败交给调用方/用户。
+    [ "${attempt}" -lt "${tries}" ] || break
     sleep 1
   done
   return 1
@@ -790,7 +793,9 @@ verify_data_plane_ready() {
     return 0
   fi
   ports="${ports# }"
-  if await_tcp_ports "127.0.0.1" "${ports}" 3; then
+  # 重试次数统一由 XM_READINESS_RETRIES 决定（曾在此硬编码 3，环境变量失效，
+  # 慢机冷启动刚过 3 秒就被判"数据面就绪自检失败"并回滚）。
+  if await_tcp_ports "127.0.0.1" "${ports}"; then
     print_ok "数据面就绪：${tcp_count} 个 TCP 入站端口可探测。"
     return 0
   fi

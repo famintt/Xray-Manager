@@ -26,13 +26,32 @@ reset() { printf 0 >"$T/clock"; printf 0 >"$T/attempt"; : >"$T/budgets"; }
 reset
 result="$(start_quick_argo_verified "$T/log" "$T/pid" 1234 8)"
 [ "$result" = fixture.trycloudflare.com ] && [ "$(cat "$T/attempt")" = 2 ]
-[ "$(tr '\n' , <"$T/budgets")" = 8,5, ]
+[ "$(tr '\n' , <"$T/budgets")" = 8,4, ]
 [ -s "$T/log.attempt-1" ]
-printf 'PASS invalid Quick Tunnel response retries within the original deadline\n'
+printf 'PASS invalid Quick Tunnel response retries with backoff within the original deadline\n'
+
+reset; success_attempt=3
+failure='failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": 429 Too Many Requests'
+result="$(start_quick_argo_verified "$T/log" "$T/pid" 1234 30 2>"$T/warnings")"
+[ "$result" = fixture.trycloudflare.com ] && [ "$(cat "$T/attempt")" = 3 ]
+[ "$(tr '\n' , <"$T/budgets")" = 30,26,20, ]
+[ -s "$T/log.attempt-1" ] && [ -s "$T/log.attempt-2" ]
+grep -qF '第 1/5 次' "$T/warnings" && grep -qF '第 2/5 次' "$T/warnings"
+printf 'PASS Cloudflare 429 / request failure retries with exponential backoff\n'
+
 reset; success_attempt=9
-if start_quick_argo_verified "$T/log" "$T/pid" 1234 20; then exit 1; fi
-[ "$(cat "$T/attempt")" = 3 ] && [ ! -e "$T/pid" ]
-printf 'PASS Quick Tunnel retry count is bounded and failed pid is removed\n'
+if start_quick_argo_verified "$T/log" "$T/pid" 1234 60; then exit 1; fi
+[ "$(cat "$T/attempt")" = 5 ] && [ ! -e "$T/pid" ]
+[ "$(tr '\n' , <"$T/budgets")" = 60,56,50,40,22, ]
+printf 'PASS Quick Tunnel retry count is bounded at 5 attempts and failed pid is removed\n'
+
+reset; success_attempt=9
+if start_quick_argo_verified "$T/log" "$T/pid" 1234 8; then exit 1; fi
+[ "$(cat "$T/attempt")" = 3 ]
+[ "$(tr '\n' , <"$T/budgets")" = 8,4,1, ]
+[ ! -e "$T/pid" ]
+printf 'PASS retry backoff is clamped to the remaining readiness deadline\n'
+
 reset; failure='unrelated authentication failure'
 if start_quick_argo_verified "$T/log" "$T/pid" 1234 20; then exit 1; fi
 [ "$(cat "$T/attempt")" = 1 ]

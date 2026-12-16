@@ -251,8 +251,8 @@ install_xray_core() {
   actual="$(printf '%s\n' "$output" | awk '{for(i=1;i<=NF;i++) if($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/){sub(/^v/,"",$i); print $i; exit}}')" || { rm -rf "$tmpdir"; return 1; }
   [ "$actual" = "$XRAY_VERSION_PLAIN" ] || { rm -rf "$tmpdir"; print_err 'Xray 候选版本不匹配。'; return 1; }
   if [ -s "$CONFIG_FILE" ]; then
-    timeout -k 1 15 "$binary" run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || {
-      print_err "候选 xray 无法加载现有配置，保留旧核心。"; rm -rf "$tmpdir"; return 1;
+    timeout -k 1 30 "$binary" run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || {
+      print_err "候选 xray 在 30 秒内未通过现有配置校验，保留旧核心。"; rm -rf "$tmpdir"; return 1;
     }
   fi
   local previous=""

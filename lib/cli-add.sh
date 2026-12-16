@@ -263,7 +263,7 @@ cli_status() {
 }
 
 cli_doctor() {
-  local fail=0 warn=0 cert avail_mb cc
+  local fail=0 warn=0 cert avail_mb cc rc=0
   printf '== %s doctor ==\n' "${SCRIPT_VERSION}"
   component_status_text
   printf '资源（只读）：\n'
@@ -282,11 +282,21 @@ cli_doctor() {
     fail=1
   fi
   if [ -x "${XRAY_BIN}" ] && [ -s "${CONFIG_FILE}" ]; then
-    if command_exists timeout && timeout -k 1 15 "${XRAY_BIN}" run -test -c "${CONFIG_FILE}" >/dev/null 2>&1; then
-      print_ok "配置校验通过"
-    else
-      print_err "配置校验失败"
+    if ! command_exists timeout; then
+      print_err "缺少 timeout，无法有界执行配置校验。"
       fail=1
+    else
+      # 慢机（低配 ARM/小内存）冷启动校验可达十余秒；15s 会把正常配置误判为失败。
+      timeout -k 1 30 "${XRAY_BIN}" run -test -c "${CONFIG_FILE}" >/dev/null 2>&1 || rc=$?
+      if [ "${rc}" = 0 ]; then
+        print_ok "配置校验通过"
+      elif [ "${rc}" = 124 ] || [ "${rc}" = 137 ]; then
+        print_err "配置校验超时（30 秒内未完成），请检查系统负载后重试。"
+        fail=1
+      else
+        print_err "配置校验失败（退出码 ${rc}）"
+        fail=1
+      fi
     fi
   fi
   case "$(service_state)" in

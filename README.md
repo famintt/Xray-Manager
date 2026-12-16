@@ -27,7 +27,11 @@ xm ins
 xm rep
 ```
 
-常用端口变量：vlrt（VLESS Vision Reality）、xrpt（XHTTP Reality）、grpt（gRPC Reality）、wspt（WS-TLS）、xwpt（XHTTP-TLS）、gwpt（gRPC-TLS）、tupt（TUIC）、hypt（Hysteria2）。Argo 可设置 argo=vlpt；argo_transport 可选 ws、xhttp 或 grpc。name 设置节点名前缀。
+常用端口变量：vlrt（VLESS Vision Reality）、xrpt（XHTTP Reality）、grpt（gRPC Reality）、wspt（WS-TLS）、xwpt（XHTTP-TLS）、gwpt（gRPC-TLS）、tupt（TUIC）、hypt（Hysteria2）。Argo 可设置 argo=vlpt（或 1/true/yes）启用，也可直接写 argo=2-65535 的端口号同时指定本地端口；argo_transport 可选 ws、xhttp 或 grpc；argo_pt 可显式指定本地端口。name 设置节点名前缀。
+
+未显式指定 argo_pt 时，Argo 本地端口默认 8001；若 8001 已被其它服务占用，会自动改用 8002–8050 中首个空闲端口并给出提示（显式 argo_pt 被占用时仍按端口冲突报错，便于发现配置问题）。
+
+就绪检查与临时隧道重试可用环境变量调节：XM_READINESS_RETRIES（默认 10）控制数据面监听/TCP 端口探测的总尝试次数；XM_ARGO_QUICK_MAX_ATTEMPTS（默认 5）与 XM_ARGO_QUICK_RETRY_DELAY（默认 2 秒，指数退避、单次上限 30 秒）控制 Cloudflare 临时隧道分配的重试预算，整体仍受 60 秒期限约束。
 
 也可从命令行添加节点：
 

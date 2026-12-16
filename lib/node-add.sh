@@ -168,9 +168,11 @@ add_vless_xhttp_cdn() { _add_vless_cdn "vless-xhttp-cdn" 8444 "CDN" xhttp; }
 add_vless_grpc_cdn() { _add_vless_cdn "vless-grpc-cdn" 8445 "CDN" grpc; }
 
 add_vless_argo() {
-  local tag port name uuid transport preferred_domain ws_path argo_mode argo_token endpoint_domain node_json secret_json
+  local tag port default_port name uuid transport preferred_domain ws_path argo_mode argo_token endpoint_domain node_json secret_json
   ensure_singbox_ready
-  port="$(prompt_port 8001)"
+  default_port="$(auto_argo_local_port 2>/dev/null || true)"
+  [ -n "${default_port}" ] || default_port=8001
+  port="$(prompt_port "${default_port}")"
   name="$(prompt_with_default "节点名称" "Argo")"
   uuid="$(prompt_optional_value "UUID（留空自动生成）")"
   uuid="${uuid:-$(generate_uuid)}"
