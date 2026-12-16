@@ -309,18 +309,12 @@ probe_edge_family() {
   command_exists curl && curl -fsS --max-time 4 "https://region1.v2.argotunnel.com" >/dev/null 2>&1
 }
 
-# 仅跟随公开 Release 网页重定向，不调用 GitHub REST/GraphQL API。
-# 网页不提供可信资产摘要：只返回版本；安装器仍按固定摘要回退。
+# 只返回版本（网页不提供可信资产摘要，安装器仍按固定摘要回退）；
+# curl / wget / git 任一可用即可，不调用 GitHub REST/GraphQL API。
 cloudflared_latest_info() {
-  local resolved tag
-  resolved="$(curl -fsSL --retry 1 --connect-timeout 10 --max-time 30 \
-    -o /dev/null -w '%{url_effective}' "https://github.com/cloudflare/cloudflared/releases/latest" 2>/dev/null)" || return 1
-  if [[ "$resolved" =~ ^https://github\.com/cloudflare/cloudflared/releases/tag/([0-9]{4}\.[0-9]+\.[0-9]+)$ ]]; then
-    tag="${BASH_REMATCH[1]}"
-    printf '%s ' "$tag"
-    return 0
-  fi
-  return 1
+  local tag
+  tag="$(github_latest_release_tag cloudflare cloudflared '[0-9]{4}\.[0-9]+\.[0-9]+')" || return 1
+  printf '%s ' "$tag"
 }
 
 cloudflared_latest_version() {
@@ -344,16 +338,9 @@ cloudflared_pin_cache_file() {
   printf '%s/cloudflared-pin.env' "${BASE_DIR}"
 }
 
-# 解析官方最新 tag：只走 git 协议，不调用 GitHub REST/GraphQL API。
+# 解析官方最新 tag：curl / wget / git 任一可用即可，不调用 GitHub REST/GraphQL API。
 cloudflared_latest_tag() {
-  local out tag
-  command_exists git || return 1
-  out="$(timeout 25 git ls-remote --tags --refs https://github.com/cloudflare/cloudflared 2>/dev/null)" || return 1
-  tag="$(printf '%s\n' "$out" |
-    sed -n 's#.*refs/tags/\([0-9]\{4\}\.[0-9]\{1,\}\.[0-9]\{1,\}\)$#\1#p' |
-    sort -V | tail -n 1)"
-  [ -n "$tag" ] || return 1
-  printf '%s' "$tag"
+  github_latest_release_tag cloudflare cloudflared '[0-9]{4}\.[0-9]+\.[0-9]+'
 }
 
 # 读取本地 pin 缓存中某版本某架构的摘要；缓存只记录我们自己下载并计算过的值。

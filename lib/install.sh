@@ -480,13 +480,12 @@ install_core_locked() {
 }
 
 update_script() {
-  local latest_tag resolved rc=0
-  resolved="$(curl -fsSL --retry 1 --connect-timeout 10 --max-time 30 -o /dev/null -w '%{url_effective}' \
-    "https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest" 2>/dev/null)" || return 1
-  latest_tag="${resolved#https://github.com/$REPO_OWNER/$REPO_NAME/releases/tag/}"
-  [[ "$resolved" == "https://github.com/$REPO_OWNER/$REPO_NAME/releases/tag/$latest_tag" && "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-    print_err '发布页面未返回有效版本号。'; return 1;
-  }
+  local latest_tag rc=0
+  latest_tag="$(latest_release_tag 2>/dev/null || true)"
+  if ! [[ "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    print_err '发布页面未返回有效版本号。'
+    return 1
+  fi
   acquire_lock || return 1
   install_release_bundle "$latest_tag" || rc=$?
   release_lock || rc=1
@@ -497,17 +496,9 @@ update_script() {
   print_ok "项目文件与服务验收完成：$latest_tag"
 }
 
-# 最新发布 tag：只跟随 releases/latest 的重定向，不调用 API。
+# 最新发布 tag：curl / wget / git 任一可用即可，不调用 GitHub APIs。
 latest_release_tag() {
-  local resolved
-  resolved="$(curl -fsSL --retry 1 --connect-timeout 10 --max-time 30 -o /dev/null -w '%{url_effective}' \
-    "https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest" 2>/dev/null)" || return 1
-  case "$resolved" in
-  "https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/tag/"v[0-9]*.[0-9]*.[0-9]*)
-    printf '%s\n' "${resolved##*/}"
-    ;;
-  *) return 1 ;;
-  esac
+  github_latest_release_tag "${REPO_OWNER}" "${REPO_NAME}" 'v[0-9]+\.[0-9]+\.[0-9]+'
 }
 
 # 菜单 1：先更新项目文件（有新版本时），再用新代码安装/更新组件并重渲染配置。

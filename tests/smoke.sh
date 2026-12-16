@@ -322,6 +322,14 @@ _cf_out="$(cloudflared_latest_tag() { return 1; }; CLOUDFLARED_CHANNEL=latest; c
 _cf_c="${_cf_out##*|}"
 if [ "${_cf_c}" = "pin" ]; then pass "latest 查询失败回退固定版本"; else fail "latest 查询失败回退固定版本 (actual [${_cf_out}])"; fi
 
+# --- v1.5.7 版本发现：curl / wget / git 任一可用 ---
+_tag_out="$(command_exists() { [ "$1" = curl ] && return 1; return 0; }; wget() { printf '  Location: https://github.com/famintt/Xray-Manager/releases/tag/v9.9.8\n'; }; latest_release_tag 2>/dev/null)"
+if [ "${_tag_out}" = "v9.9.8" ]; then pass "latest_release_tag 在无 curl 时回退 wget"; else fail "latest_release_tag 在无 curl 时回退 wget (actual [${_tag_out}])"; fi
+_tag_out="$(command_exists() { case "$1" in curl|wget) return 1 ;; esac; return 0; }; git() { printf 'abc\trefs/tags/v9.9.7\n'; }; latest_release_tag 2>/dev/null)"
+if [ "${_tag_out}" = "v9.9.7" ]; then pass "latest_release_tag 在无 curl/wget 时回退 git"; else fail "latest_release_tag 在无 curl/wget 时回退 git (actual [${_tag_out}])"; fi
+_tag_out="$(command_exists() { [ "$1" = curl ] && return 1; return 0; }; wget() { printf '  Location: https://github.com/cloudflare/cloudflared/releases/tag/2099.2.2\n'; }; cloudflared_latest_tag 2>/dev/null)"
+if [ "${_tag_out}" = "2099.2.2" ]; then pass "cloudflared_latest_tag 在无 curl 时回退 wget"; else fail "cloudflared_latest_tag 在无 curl 时回退 wget (actual [${_tag_out}])"; fi
+
 # --- 菜单 1 与 7 合并（v1.3.6）---
 if grep -q "1. 安装/更新（代码+组件+配置）" lib/menu.sh; then pass "菜单合并为安装/更新（代码+组件+配置）"; else fail "菜单合并为安装/更新（代码+组件+配置）"; fi
 if grep -q "更新项目文件" lib/menu.sh; then fail "菜单不再有独立的更新项目文件"; else pass "菜单不再有独立的更新项目文件"; fi
