@@ -54,15 +54,18 @@ random_free_port() {
 
 sni_candidates() {
   cat <<'EOF'
-dl-cdn.alpinelinux.org
-deb.debian.org
-crates.io
-pypi.org
-rubygems.org
-addons.mozilla.org
-formulae.brew.sh
-static.rust-lang.org
-cpan.org
+www.sinet.ad.jp
+www.osaka-u.ac.jp
+www.kyushu-u.ac.jp
+www.nus.edu.sg
+www.hku.hk
+www.hkust.edu.hk
+www.polyu.edu.hk
+www.cmu.edu
+www.waikato.ac.nz
+www.ncku.edu.tw
+www.ncu.edu.tw
+www.ethz.ch
 EOF
 }
 
@@ -102,7 +105,7 @@ cli_sni() {
   if best="$(detect_sni_best)"; then
     print_ok "推荐 SNI：${best}"
   else
-    print_warn "自动检测失败，建议使用 pypi.org"
+    print_warn "自动检测失败，建议使用 ${DEFAULT_TLS_SERVER}"
     return 1
   fi
 }
@@ -164,7 +167,7 @@ cli_add() {
   case "${argo_mode}" in ''|temp|token) ;; *) print_err "--argo-mode 仅支持 temp/token"; return 2 ;; esac
   [ -n "${name}" ] || name="${protocol}-${port}"
   if [ "${sni}" = "auto" ]; then
-    sni="$(detect_sni_best || printf 'pypi.org')"
+    sni="$(detect_sni_best || printf '%s' "$DEFAULT_TLS_SERVER")"
   fi
   export name
   [ -n "${uuid}" ] && export uuid

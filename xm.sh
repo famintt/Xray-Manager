@@ -7,7 +7,7 @@ set -eEuo pipefail
 umask 077
 
 PROJECT_NAME="Xray 管理器"
-SCRIPT_VERSION="1.5.7"
+SCRIPT_VERSION="1.5.8"
 REPO_OWNER="famintt"
 REPO_NAME="Xray-Manager"
 
@@ -29,8 +29,8 @@ SYSTEMD_WATCHDOG_TIMER_FILE="/etc/systemd/system/${WATCHDOG_TIMER_NAME}"
 OPENRC_SERVICE_FILE="/etc/init.d/${SERVICE_NAME}"
 
 DEFAULT_CDN_DOMAIN="saas.sin.fan"
-DEFAULT_REALITY_SERVER="pypi.org"
-DEFAULT_TLS_SERVER="pypi.org"
+DEFAULT_REALITY_SERVER="www.waikato.ac.nz"
+DEFAULT_TLS_SERVER="www.waikato.ac.nz"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XM_READ_ONLY_REQUEST=0

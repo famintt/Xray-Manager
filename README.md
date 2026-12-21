@@ -36,9 +36,9 @@ xm rep
 也可从命令行添加节点：
 
 ```bash
-xm add --protocol reality --port 2083 --sni www.bing.com
+xm add --protocol reality --port 2083 --sni www.waikato.ac.nz
 xm add --protocol xhttp-reality --port 8443
-xm add --protocol tuic --port 11444 --sni www.apple.com
+xm add --protocol tuic --port 11444 --sni www.nus.edu.sg
 xm add --protocol hy2 --port 11443
 ```
 

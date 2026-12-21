@@ -340,6 +340,10 @@ if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | awk '/cloudf
 if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | awk '/cloudflared_record_digest/{r=NR} /install_atomic/{i=NR} END{exit !(r>0 && i>0 && r<i)}'; then pass "TOFU 摘要先落盘再发布"; else fail "TOFU 摘要先落盘再发布"; fi
 if awk '/^install_cloudflared_candidate\(\)/,/^}/' lib/install.sh | grep -F '下载 cloudflared ${version} 失败' >/dev/null; then pass "下载失败路径带错误信息"; else fail "下载失败路径带错误信息"; fi
 if awk '/^cloudflared_runtime_version_ok\(\)/,/^}/' lib/install.sh | grep -F 'timeout -s KILL "$seconds"' >/dev/null; then pass "候选版本探测有超时"; else fail "候选版本探测有超时"; fi
+# --- v1.5.8 SNI 候选与默认值改为冷门大学域名 ---
+if sni_candidates | grep -qx "www.waikato.ac.nz" && sni_candidates | grep -qx "www.hku.hk" && ! sni_candidates | grep -qx "pypi.org"; then pass "SNI 候选使用大学域名"; else fail "SNI 候选使用大学域名"; fi
+if grep -q 'DEFAULT_REALITY_SERVER="www.waikato.ac.nz"' xm.sh && grep -q 'DEFAULT_TLS_SERVER="www.waikato.ac.nz"' xm.sh; then pass "默认 SNI 改为大学域名"; else fail "默认 SNI 改为大学域名"; fi
+if grep -q "www.ethz.ch" interface/index.html && ! grep -q "pypi.org" interface/index.html; then pass "interface 下拉列表同步大学域名"; else fail "interface 下拉列表同步大学域名"; fi
 if [ "${FAIL}" -gt 0 ]; then
   printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
   exit 1
