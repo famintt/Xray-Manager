@@ -344,6 +344,26 @@ if awk '/^cloudflared_runtime_version_ok\(\)/,/^}/' lib/install.sh | grep -F 'ti
 if sni_candidates | grep -qx "www.waikato.ac.nz" && sni_candidates | grep -qx "www.hku.hk" && ! sni_candidates | grep -qx "pypi.org"; then pass "SNI 候选使用大学域名"; else fail "SNI 候选使用大学域名"; fi
 if grep -q 'DEFAULT_REALITY_SERVER="www.waikato.ac.nz"' xm.sh && grep -q 'DEFAULT_TLS_SERVER="www.waikato.ac.nz"' xm.sh; then pass "默认 SNI 改为大学域名"; else fail "默认 SNI 改为大学域名"; fi
 if grep -q "www.ethz.ch" interface/index.html && ! grep -q "pypi.org" interface/index.html; then pass "interface 下拉列表同步大学域名"; else fail "interface 下拉列表同步大学域名"; fi
+
+# ELF 加载器（Alpine gcompat）：exe 指向 ld-* 时按 argv 识别真实二进制
+if command -v sleep >/dev/null 2>&1; then
+  _sleep_bin="$(command -v sleep)"
+  for _cand in /lib/ld-musl-*.so.1 /lib/ld-linux-*.so* /lib64/ld-linux-*.so* /usr/lib/*-linux-gnu/ld-linux-*.so*; do
+    [ -x "${_cand}" ] || continue
+    "${_cand}" "${_sleep_bin}" 20 &
+    _ld_pid=$!
+    sleep 0.3
+    if kill -0 "${_ld_pid}" 2>/dev/null && [[ "$(readlink "/proc/${_ld_pid}/exe" 2>/dev/null || true)" == *ld-*.so* ]]; then
+      if pid_matches_binary "${_ld_pid}" "${_sleep_bin}"; then pass "pid_matches_binary 识别 ELF 加载器启动的程序"; else fail "pid_matches_binary 识别 ELF 加载器启动的程序"; fi
+      if pid_matches_binary "${_ld_pid}" "/nonexistent/other-binary"; then fail "pid_matches_binary 加载器场景拒绝无关程序"; else pass "pid_matches_binary 加载器场景拒绝无关程序"; fi
+      kill "${_ld_pid}" 2>/dev/null || true
+      break
+    fi
+    kill "${_ld_pid}" 2>/dev/null || true
+    wait "${_ld_pid}" 2>/dev/null || true
+  done
+fi
+
 if [ "${FAIL}" -gt 0 ]; then
   printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
   exit 1
